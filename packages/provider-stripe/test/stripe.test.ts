@@ -1,0 +1,809 @@
+import { isPaymentError } from "@paykeel/core";
+import { bytesToHex, hmacSha256Sign } from "@paykeel/core/internal";
+import { describe, expect, it, vi } from "vitest";
+import { createStripeProvider, STRIPE_CAPABILITIES } from "../src/index.js";
+
+const TEST_KEY = "sk_test_1234567890";
+const WEBHOOK_SECRET = "whsec_test_secret_paykeel";
+const FIXED_NOW_MS = 1_750_000_000_000;
+const FIXED_NOW_SEC = Math.floor(FIXED_NOW_MS / 1000);
+const LOCAL_BASE = "http://localhost:8787";
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
+async function signStripePayload(
+  secret: string,
+  payload: string,
+  timestamp = FIXED_NOW_SEC,
+  extraV1?: string[],
+): Promise<string> {
+  const mac = await hmacSha256Sign(secret, `${timestamp}.${payload}`);
+  const hex = bytesToHex(mac);
+  const v1Parts = [...(extraV1 ?? []), hex].map((sig) => `v1=${sig}`);
+  return `t=${timestamp},${v1Parts.join(",")}`;
+}
+
+describe("@paykeel/provider-stripe", () => {
+  it("freezes capabilities and enforces key/mode consistency", () => {
+    expect(Object.isFrozen(STRIPE_CAPABILITIES)).toBe(true);
+    expect(STRIPE_CAPABILITIES.checkoutModes).toEqual(["redirect"]);
+    expect(STRIPE_CAPABILITIES.webhookVerify).toBe("hmac-sha256");
+
+    expect(() =>
+      createStripeProvider({
+        apiKey: "sk_live_abc",
+        webhookSecret: WEBHOOK_SECRET,
+        mode: "test",
+      }),
+    ).toThrowError(/conflicts with configured mode/);
+  });
+
+  it("creates one-time checkout session without polluting cancel_url when omitted", async () => {
+    const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      expect(String(input)).toContain("/v1/checkout/sessions");
+      expect(init?.method).toBe("POST");
+      const headers = new Headers(init?.headers);
+      expect(headers.get("Authorization")).toBe(`Bearer ${TEST_KEY}`);
+      expect(headers.get("Idempotency-Key")).toBe("paykeel:checkout:ord_1");
+
+      const body = init?.body as URLSearchParams;
+      expect(body.get("mode")).toBe("payment");
+      expect(body.get("success_url")).toBe(`${LOCAL_BASE}/success`);
+      expect(body.get("cancel_url")).toBeNull();
+      expect(body.get("client_reference_id")).toBe("ord_1");
+      expect(body.get("line_items[0][price_data][currency]")).toBe("usd");
+      expect(body.get("line_items[0][price_data][unit_amount]")).toBe("1999");
+      expect(body.get("metadata[order_id]")).toBe("ord_1");
+
+      return jsonResponse({
+        id: "cs_test_001",
+        url: `${LOCAL_BASE}/checkout/cs_test_001`,
+        expires_at: FIXED_NOW_SEC + 1800,
+        livemode: false,
+      });
+    });
+
+    const stripe = createStripeProvider({
+      apiKey: TEST_KEY,
+      webhookSecret: WEBHOOK_SECRET,
+      fetch: fetchMock,
+    });
+
+    const session = await stripe.createCheckout({
+      orderId: "ord_1",
+      money: { amount: 1999, currency: "usd" },
+      subject: "Pro License",
+      successUrl: `${LOCAL_BASE}/success`,
+    });
+
+    expect(session.provider).toBe("stripe");
+    expect(session.providerOrderId).toBe("cs_test_001");
+    expect(session.checkoutUrl).toBe(`${LOCAL_BASE}/checkout/cs_test_001`);
+    expect(session.mode).toBe("redirect");
+  });
+
+  it("rejects floating-point amounts and blank subjects before sending HTTP requests", async () => {
+    const fetchMock = vi.fn();
+    const stripe = createStripeProvider({
+      apiKey: TEST_KEY,
+      webhookSecret: WEBHOOK_SECRET,
+      fetch: fetchMock,
+    });
+
+    await expect(
+      stripe.createCheckout({
+        orderId: "ord_bad",
+        money: { amount: 19.99, currency: "USD" },
+        subject: "Bad Amount",
+        successUrl: `${LOCAL_BASE}/success`,
+      }),
+    ).rejects.toMatchObject({ code: "validation" });
+
+    await expect(
+      stripe.createCheckout({
+        orderId: "ord_blank_subj",
+        money: { amount: 1999, currency: "USD" },
+        subject: "   ",
+        successUrl: `${LOCAL_BASE}/success`,
+      }),
+    ).rejects.toMatchObject({ code: "validation" });
+
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("queries checkout session with expanded charge refund state and expires order", async () => {
+    const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      if (init?.method === "GET") {
+        expect(url).toContain(
+          "/v1/checkout/sessions/cs_test_001?expand[]=payment_intent.latest_charge&expand[]=invoice",
+        );
+        return jsonResponse({
+          id: "cs_test_001",
+          client_reference_id: "ord_1",
+          payment_status: "paid",
+          status: "complete",
+          amount_total: 2500,
+          currency: "usd",
+          created: FIXED_NOW_SEC,
+          customer: { id: "cus_123", object: "customer" },
+          payment_intent: {
+            id: "pi_001",
+            amount: 2500,
+            latest_charge: { id: "ch_001", amount_refunded: 1000 },
+          },
+          metadata: { order_id: "ord_1" },
+          livemode: false,
+        });
+      }
+      expect(url).toContain("/v1/checkout/sessions/cs_test_001/expire");
+      return jsonResponse({
+        id: "cs_test_001",
+        client_reference_id: "ord_1",
+        status: "expired",
+        livemode: false,
+      });
+    });
+
+    const stripe = createStripeProvider({
+      apiKey: TEST_KEY,
+      webhookSecret: WEBHOOK_SECRET,
+      fetch: fetchMock,
+    });
+
+    const order = await stripe.getOrder({ providerOrderId: "cs_test_001" });
+    expect(order.status).toBe("partially_refunded");
+    expect(order.refundedAmount).toBe(1000);
+    expect(order.customerId).toBe("cus_123");
+    expect(order.money).toEqual({ amount: 2500, currency: "USD" });
+
+    const closed = await stripe.closeOrder({ providerOrderId: "cs_test_001" });
+    expect(closed.closed).toBe(true);
+  });
+
+  it("resolves cs_ checkout session IDs during refund() and flags write-unknown on network drop", async () => {
+    const okFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      if (init?.method === "GET" && url.endsWith("/v1/checkout/sessions/cs_test_99")) {
+        return jsonResponse({
+          id: "cs_test_99",
+          payment_intent: { id: "pi_123" },
+          livemode: false,
+        });
+      }
+      const headers = new Headers(init?.headers);
+      expect(headers.get("Idempotency-Key")).toBe("paykeel:refund:ref_1");
+      const body = init?.body as URLSearchParams;
+      expect(body.get("payment_intent")).toBe("pi_123");
+      expect(body.get("amount")).toBe("500");
+      return jsonResponse({
+        id: "re_123",
+        payment_intent: "pi_123",
+        amount: 500,
+        currency: "usd",
+        status: "succeeded",
+        livemode: false,
+      });
+    });
+
+    const stripeOk = createStripeProvider({
+      apiKey: TEST_KEY,
+      webhookSecret: WEBHOOK_SECRET,
+      fetch: okFetch,
+    });
+
+    const refund = await stripeOk.refund({
+      refundId: "ref_1",
+      providerOrderId: "cs_test_99",
+      money: { amount: 500, currency: "USD" },
+    });
+    expect(refund.status).toBe("succeeded");
+    expect(refund.providerRefundId).toBe("re_123");
+    expect(refund.providerOrderId).toBe("pi_123");
+
+    const dropFetch = vi.fn(async () => {
+      throw new TypeError("fetch failed");
+    });
+    const stripeDrop = createStripeProvider({
+      apiKey: TEST_KEY,
+      webhookSecret: WEBHOOK_SECRET,
+      fetch: dropFetch,
+    });
+
+    try {
+      await stripeDrop.refund({
+        refundId: "ref_2",
+        providerOrderId: "pi_123",
+        money: { amount: 500, currency: "USD" },
+      });
+      expect.unreachable();
+    } catch (err) {
+      expect(isPaymentError(err)).toBe(true);
+      if (isPaymentError(err)) {
+        expect(err.code).toBe("network_error");
+        expect(err.isWriteUnknown).toBe(true);
+      }
+    }
+  });
+
+  it("separates cancelAtPeriodEnd from terminal canceled status and creates portal session", async () => {
+    const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/v1/billing_portal/sessions")) {
+        return jsonResponse({ url: `${LOCAL_BASE}/portal/abc`, livemode: false });
+      }
+      if (init?.method === "POST") {
+        const body = init.body as URLSearchParams;
+        expect(body.get("cancel_at_period_end")).toBe("true");
+        return jsonResponse({
+          id: "sub_1",
+          customer: "cus_1",
+          status: "active",
+          cancel_at_period_end: true,
+          current_period_end: FIXED_NOW_SEC + 86400,
+          livemode: false,
+          metadata: {},
+        });
+      }
+      return jsonResponse({
+        id: "sub_1",
+        customer: "cus_1",
+        status: "canceled",
+        cancel_at_period_end: false,
+        livemode: false,
+        metadata: {},
+      });
+    });
+
+    const stripe = createStripeProvider({
+      apiKey: TEST_KEY,
+      webhookSecret: WEBHOOK_SECRET,
+      fetch: fetchMock,
+    });
+
+    const scheduled = await stripe.cancelSubscription({
+      subscriptionId: "sub_1",
+      cancelAtPeriodEnd: true,
+    });
+    expect(scheduled.status).toBe("active");
+    expect(scheduled.cancelAtPeriodEnd).toBe(true);
+
+    const immediate = await stripe.cancelSubscription({
+      subscriptionId: "sub_1",
+      cancelAtPeriodEnd: false,
+    });
+    expect(immediate.status).toBe("canceled");
+    expect(immediate.cancelAtPeriodEnd).toBe(false);
+
+    const portal = await stripe.createPortalSession({
+      customerId: "cus_1",
+      returnUrl: `${LOCAL_BASE}/billing`,
+    });
+    expect(portal.url).toBe(`${LOCAL_BASE}/portal/abc`);
+  });
+
+  it("verifies rotated HMAC webhook signatures, failed invoice amount_due, and livemode safety", async () => {
+    const stripe = createStripeProvider({
+      apiKey: TEST_KEY,
+      webhookSecret: WEBHOOK_SECRET,
+      now: () => FIXED_NOW_MS,
+    });
+
+    const payload = JSON.stringify({
+      id: "evt_123",
+      type: "checkout.session.completed",
+      created: FIXED_NOW_SEC,
+      livemode: false,
+      data: {
+        object: {
+          id: "cs_test_1",
+          livemode: false,
+          payment_intent: { id: "pi_test_1" },
+          payment_status: "paid",
+          client_reference_id: "ord_99",
+          amount_total: 4900,
+          currency: "usd",
+          customer: { id: "cus_99" },
+          metadata: { order_id: "ord_99" },
+        },
+      },
+    });
+
+    const rotatedHeader = await signStripePayload(WEBHOOK_SECRET, payload, FIXED_NOW_SEC, [
+      "deadbeef".repeat(8),
+    ]);
+    const req = new Request(`${LOCAL_BASE}/webhooks/stripe`, {
+      method: "POST",
+      headers: { "Stripe-Signature": rotatedHeader },
+      body: payload,
+    });
+
+    const event = await stripe.verifyAndParseWebhook(req);
+    expect(event.eventId).toBe("evt_123");
+    expect(event.type).toBe("payment.succeeded");
+    expect(event.orderId).toBe("ord_99");
+    expect(event.providerOrderId).toBe("pi_test_1");
+    expect(event.customerId).toBe("cus_99");
+    expect(event.amount).toBe(4900);
+    expect(event.currency).toBe("USD");
+
+    // Failed recurring invoice where amount_paid === 0 must report amount_due (2900)
+    const failedInvoicePayload = JSON.stringify({
+      id: "evt_inv_fail",
+      type: "invoice.payment_failed",
+      created: FIXED_NOW_SEC,
+      livemode: false,
+      data: {
+        object: {
+          id: "in_test_1",
+          livemode: false,
+          amount_paid: 0,
+          amount_due: 2900,
+          currency: "usd",
+          customer: "cus_99",
+          parent: {
+            subscription_details: {
+              subscription: "sub_acacia_1",
+              metadata: { order_id: "ord_sub_99" },
+            },
+          },
+          metadata: {},
+        },
+      },
+    });
+    const failedInvSig = await signStripePayload(
+      WEBHOOK_SECRET,
+      failedInvoicePayload,
+      FIXED_NOW_SEC,
+    );
+    const failedInvEvent = await stripe.verifyAndParseWebhook({
+      headers: { "stripe-signature": failedInvSig },
+      rawBody: failedInvoicePayload,
+    });
+    expect(failedInvEvent.type).toBe("payment.failed");
+    expect(failedInvEvent.amount).toBe(2900);
+    expect(failedInvEvent.subscriptionId).toBe("sub_acacia_1");
+    expect(failedInvEvent.orderId).toBe("ord_sub_99");
+
+    const staleHeader = await signStripePayload(WEBHOOK_SECRET, payload, FIXED_NOW_SEC - 1000);
+    await expect(
+      stripe.verifyAndParseWebhook({
+        headers: { "stripe-signature": staleHeader },
+        rawBody: payload,
+      }),
+    ).rejects.toMatchObject({ code: "signature_invalid" });
+
+    // Reject mismatch on data.object.livemode even if outer event.livemode matches
+    const innerLivePayload = JSON.stringify({
+      id: "evt_mismatch",
+      type: "checkout.session.completed",
+      created: FIXED_NOW_SEC,
+      livemode: false,
+      data: {
+        object: {
+          id: "cs_live_1",
+          livemode: true,
+          payment_status: "paid",
+          amount_total: 1000,
+          currency: "usd",
+        },
+      },
+    });
+    const innerLiveHeader = await signStripePayload(
+      WEBHOOK_SECRET,
+      innerLivePayload,
+      FIXED_NOW_SEC,
+    );
+    await expect(
+      stripe.verifyAndParseWebhook({
+        headers: { "stripe-signature": innerLiveHeader },
+        rawBody: innerLivePayload,
+      }),
+    ).rejects.toMatchObject({ code: "validation" });
+  });
+
+  it("supports catalog productId checkout without money, pi_ getOrder/closeOrder, no_payment_required, latest_charge.created paidAt, getRefund, and basil subscription periods", async () => {
+    const paidAtSec = FIXED_NOW_SEC - 120;
+    const periodStartSec = FIXED_NOW_SEC;
+    const periodEndSec = FIXED_NOW_SEC + 30 * 86400;
+
+    const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/v1/checkout/sessions") && init?.method === "POST") {
+        const body = init.body as URLSearchParams;
+        expect(body.get("line_items[0][price]")).toBe("price_pro_monthly");
+        expect(body.get("mode")).toBe("subscription");
+        return jsonResponse({
+          id: "cs_test_cat_1",
+          url: `${LOCAL_BASE}/checkout/cs_test_cat_1`,
+          livemode: false,
+        });
+      }
+      if (url.includes("/v1/payment_intents/pi_test_99?expand[]=latest_charge")) {
+        return jsonResponse({
+          id: "pi_test_99",
+          status: "succeeded",
+          amount: 4000,
+          currency: "usd",
+          created: FIXED_NOW_SEC - 600,
+          latest_charge: {
+            id: "ch_test_99",
+            created: paidAtSec,
+            amount_refunded: 0,
+          },
+          customer: "cus_pi_99",
+          metadata: { order_id: "ord_pi_99" },
+          livemode: false,
+        });
+      }
+      if (url.endsWith("/v1/payment_intents/pi_test_open/cancel") && init?.method === "POST") {
+        return jsonResponse({
+          id: "pi_test_open",
+          status: "canceled",
+          metadata: { order_id: "ord_pi_open" },
+          livemode: false,
+        });
+      }
+      if (
+        url.includes("/v1/checkout/sessions/cs_test_free?expand[]=payment_intent.latest_charge")
+      ) {
+        return jsonResponse({
+          id: "cs_test_free",
+          payment_status: "no_payment_required",
+          status: "complete",
+          amount_total: 0,
+          currency: "usd",
+          client_reference_id: "ord_free",
+          livemode: false,
+        });
+      }
+      if (url.endsWith("/v1/refunds/re_test_77") && init?.method === "GET") {
+        return jsonResponse({
+          id: "re_test_77",
+          payment_intent: "pi_test_99",
+          amount: 1200,
+          currency: "usd",
+          status: "succeeded",
+          metadata: { refund_id: "ref_77", order_id: "ord_pi_99" },
+          livemode: false,
+        });
+      }
+      if (url.endsWith("/v1/subscriptions/sub_basil_1") && init?.method === "GET") {
+        return jsonResponse({
+          id: "sub_basil_1",
+          customer: "cus_basil",
+          status: "active",
+          cancel_at_period_end: false,
+          items: {
+            data: [
+              {
+                current_period_start: periodStartSec,
+                current_period_end: periodEndSec,
+                price: {
+                  id: "price_pro_monthly",
+                  recurring: { interval: "month", interval_count: 1 },
+                },
+              },
+            ],
+          },
+          metadata: {},
+          livemode: false,
+        });
+      }
+      throw new Error(`Unexpected Stripe URL: ${url}`);
+    });
+
+    const stripe = createStripeProvider({
+      apiKey: TEST_KEY,
+      webhookSecret: WEBHOOK_SECRET,
+      fetch: fetchMock,
+    });
+
+    const catSession = await stripe.createCheckout({
+      orderId: "ord_cat_1",
+      productId: "price_pro_monthly",
+      paymentType: "subscription",
+      successUrl: `${LOCAL_BASE}/ok`,
+    });
+    expect(catSession.providerOrderId).toBe("cs_test_cat_1");
+
+    const piOrder = await stripe.getOrder({ providerOrderId: "pi_test_99" });
+    expect(piOrder.status).toBe("succeeded");
+    expect(piOrder.paidAt).toBe(new Date(paidAtSec * 1000).toISOString());
+
+    const canceledPi = await stripe.closeOrder({ providerOrderId: "pi_test_open" });
+    expect(canceledPi.closed).toBe(true);
+    expect(canceledPi.orderId).toBe("ord_pi_open");
+
+    const freeOrder = await stripe.getOrder({ providerOrderId: "cs_test_free" });
+    expect(freeOrder.status).toBe("succeeded");
+
+    const refund = await stripe.getRefund({ providerRefundId: "re_test_77" });
+    expect(refund.refundId).toBe("ref_77");
+    expect(refund.money).toEqual({ amount: 1200, currency: "USD" });
+
+    const sub = await stripe.getSubscription({ subscriptionId: "sub_basil_1" });
+    expect(sub.currentPeriodStart).toBe(new Date(periodStartSec * 1000).toISOString());
+    expect(sub.currentPeriodEnd).toBe(new Date(periodEndSec * 1000).toISOString());
+
+    // Reject invalid ID prefixes
+    await expect(stripe.getOrder({ providerOrderId: "in_invalid" })).rejects.toMatchObject({
+      code: "validation",
+    });
+    await expect(stripe.closeOrder({ providerOrderId: "ch_invalid" })).rejects.toMatchObject({
+      code: "validation",
+    });
+    await expect(stripe.getRefund({ providerRefundId: "pi_invalid" })).rejects.toMatchObject({
+      code: "validation",
+    });
+  });
+
+  it("maps refund.created/updated/failed and ignores legacy invoice.payment_succeeded to prevent double-crediting", async () => {
+    const stripe = createStripeProvider({
+      apiKey: TEST_KEY,
+      webhookSecret: WEBHOOK_SECRET,
+      now: () => FIXED_NOW_MS,
+    });
+
+    async function send(eventObj: Record<string, unknown>) {
+      const rawBody = JSON.stringify({
+        created: FIXED_NOW_SEC,
+        livemode: false,
+        ...eventObj,
+      });
+      const sig = await signStripePayload(WEBHOOK_SECRET, rawBody, FIXED_NOW_SEC);
+      return stripe.verifyAndParseWebhook({ headers: { "stripe-signature": sig }, rawBody });
+    }
+
+    const refOk = await send({
+      id: "evt_ref_ok",
+      type: "refund.created",
+      data: {
+        object: {
+          id: "re_1",
+          livemode: false,
+          status: "succeeded",
+          amount: 750,
+          currency: "usd",
+          payment_intent: "pi_1",
+          metadata: { refund_id: "ref_1", order_id: "ord_1" },
+        },
+      },
+    });
+    expect(refOk.type).toBe("refund.succeeded");
+    expect(refOk.refundId).toBe("ref_1");
+    expect(refOk.providerRefundId).toBe("re_1");
+    expect(refOk.amount).toBe(750);
+
+    const refFail = await send({
+      id: "evt_ref_fail",
+      type: "refund.updated",
+      data: {
+        object: {
+          id: "re_2",
+          livemode: false,
+          status: "failed",
+          amount: 500,
+          currency: "usd",
+          payment_intent: "pi_1",
+          metadata: {},
+        },
+      },
+    });
+    expect(refFail.type).toBe("refund.failed");
+
+    const refFailedEvt = await send({
+      id: "evt_ref_failed_evt",
+      type: "refund.failed",
+      data: {
+        object: {
+          id: "re_3",
+          livemode: false,
+          status: "failed",
+          amount: 500,
+          currency: "usd",
+          payment_intent: "pi_1",
+          metadata: {},
+        },
+      },
+    });
+    expect(refFailedEvt.type).toBe("refund.failed");
+
+    // Legacy invoice.payment_succeeded MUST be ignored (code: "unsupported"); only invoice.paid emits payment.succeeded
+    await expect(
+      send({
+        id: "evt_dup_inv",
+        type: "invoice.payment_succeeded",
+        data: { object: { id: "in_1", livemode: false, amount_paid: 1000, currency: "usd" } },
+      }),
+    ).rejects.toMatchObject({ code: "unsupported" });
+
+    // Fake refund.succeeded is not a real Stripe event type
+    await expect(
+      send({
+        id: "evt_fake_ref",
+        type: "refund.succeeded",
+        data: { object: { id: "re_x", livemode: false, status: "succeeded" } },
+      }),
+    ).rejects.toMatchObject({ code: "unsupported" });
+
+    // Pending refund.created is ignored until terminal status
+    await expect(
+      send({
+        id: "evt_ref_pend",
+        type: "refund.created",
+        data: { object: { id: "re_p", livemode: false, status: "pending" } },
+      }),
+    ).rejects.toMatchObject({ code: "unsupported" });
+
+    // Post-settlement refund.updated (destination_details enrichment without status change) is ignored
+    await expect(
+      send({
+        id: "evt_ref_enrich",
+        type: "refund.updated",
+        data: {
+          object: {
+            id: "re_1",
+            livemode: false,
+            status: "succeeded",
+            amount: 750,
+            currency: "usd",
+          },
+          previous_attributes: { destination_details: { card: { reference_status: "pending" } } },
+        },
+      }),
+    ).rejects.toMatchObject({ code: "unsupported" });
+
+    // Genuine async pending -> succeeded refund.updated emits refund.succeeded
+    const refAsyncSettled = await send({
+      id: "evt_ref_async_ok",
+      type: "refund.updated",
+      data: {
+        object: {
+          id: "re_async",
+          livemode: false,
+          status: "succeeded",
+          amount: 750,
+          currency: "usd",
+          payment_intent: "pi_1",
+          metadata: { refund_id: "ref_async", order_id: "ord_1" },
+        },
+        previous_attributes: { status: "pending" },
+      },
+    });
+    expect(refAsyncSettled.type).toBe("refund.succeeded");
+    expect(refAsyncSettled.refundId).toBe("ref_async");
+
+    // Legacy charge.refunded MUST be ignored (code: "unsupported") to prevent duplicate refunds
+    // and cumulative amount_refunded corruption when refund.created/updated/failed are active
+    await expect(
+      send({
+        id: "evt_chg_ref",
+        type: "charge.refunded",
+        data: {
+          object: {
+            id: "ch_1",
+            livemode: false,
+            payment_intent: "pi_1",
+            amount_refunded: 300,
+            currency: "usd",
+          },
+        },
+      }),
+    ).rejects.toMatchObject({ code: "unsupported" });
+
+    // Malformed trailing-garbage timestamp in Stripe-Signature header MUST be rejected as signature_invalid
+    await expect(
+      stripe.verifyAndParseWebhook({
+        headers: { "stripe-signature": `t=${FIXED_NOW_SEC}abc,v1=${"00".repeat(32)}` },
+        rawBody: "{}",
+      }),
+    ).rejects.toMatchObject({ code: "signature_invalid" });
+
+    // Setup and subscription checkout.session.completed are ignored (subscription payments arrive via invoice.paid)
+    await expect(
+      send({
+        id: "evt_cs_setup",
+        type: "checkout.session.completed",
+        data: {
+          object: {
+            id: "cs_setup_1",
+            livemode: false,
+            mode: "setup",
+            payment_status: "no_payment_required",
+          },
+        },
+      }),
+    ).rejects.toMatchObject({ code: "unsupported" });
+
+    await expect(
+      send({
+        id: "evt_cs_sub",
+        type: "checkout.session.completed",
+        data: {
+          object: {
+            id: "cs_sub_1",
+            livemode: false,
+            mode: "subscription",
+            payment_status: "paid",
+            amount_total: 700,
+            currency: "usd",
+          },
+        },
+      }),
+    ).rejects.toMatchObject({ code: "unsupported" });
+  });
+
+  it("distinguishes untouched vs declined requires_payment_method and reads subscription paidAt from expanded invoice", async () => {
+    const invoicePaidAtSec = FIXED_NOW_SEC - 60;
+    const fetchMock = vi.fn(async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.includes("/v1/payment_intents/pi_fresh")) {
+        return jsonResponse({
+          id: "pi_fresh",
+          status: "requires_payment_method",
+          last_payment_error: null,
+          amount: 2000,
+          currency: "usd",
+          metadata: { order_id: "ord_fresh" },
+          livemode: false,
+        });
+      }
+      if (url.includes("/v1/payment_intents/pi_declined")) {
+        return jsonResponse({
+          id: "pi_declined",
+          status: "requires_payment_method",
+          last_payment_error: { code: "card_declined", message: "Your card was declined." },
+          amount: 2000,
+          currency: "usd",
+          metadata: { order_id: "ord_declined" },
+          livemode: false,
+        });
+      }
+      if (url.includes("/v1/checkout/sessions/cs_sub_paid")) {
+        expect(url).toContain("expand[]=invoice");
+        return jsonResponse({
+          id: "cs_sub_paid",
+          mode: "subscription",
+          status: "complete",
+          payment_status: "paid",
+          payment_intent: null,
+          amount_total: 700,
+          currency: "usd",
+          customer: "cus_sub_1",
+          subscription: "sub_1",
+          invoice: {
+            id: "in_sub_1",
+            status: "paid",
+            status_transitions: { paid_at: invoicePaidAtSec },
+          },
+          metadata: { order_id: "ord_sub_paid" },
+          livemode: false,
+        });
+      }
+      throw new Error(`Unexpected Stripe URL: ${url}`);
+    });
+
+    const stripe = createStripeProvider({
+      apiKey: TEST_KEY,
+      webhookSecret: WEBHOOK_SECRET,
+      fetch: fetchMock,
+    });
+
+    const freshOrder = await stripe.getOrder({ providerOrderId: "pi_fresh" });
+    expect(freshOrder.status).toBe("pending");
+
+    const declinedOrder = await stripe.getOrder({ providerOrderId: "pi_declined" });
+    expect(declinedOrder.status).toBe("failed");
+
+    const subOrder = await stripe.getOrder({ providerOrderId: "cs_sub_paid" });
+    expect(subOrder.status).toBe("succeeded");
+    expect(subOrder.paidAt).toBe(new Date(invoicePaidAtSec * 1000).toISOString());
+    expect(subOrder.subscriptionId).toBe("sub_1");
+  });
+});

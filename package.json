@@ -1,0 +1,42 @@
+{
+  "name": "paykeel-monorepo",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=20.0.0",
+    "pnpm": ">=9.0.0"
+  },
+  "packageManager": "pnpm@12.16.1",
+  "scripts": {
+    "build": "pnpm -r --filter './packages/*' run build",
+    "typecheck": "pnpm -r run typecheck",
+    "lint": "biome check .",
+    "lint:fix": "biome check --write .",
+    "format": "biome format --write .",
+    "check:edge": "node scripts/check-edge-purity.mjs",
+    "check:packages": "node scripts/check-packages.mjs",
+    "check:example": "pnpm --filter @paykeel/example-cloudflare-worker exec wrangler deploy --dry-run --outdir .wrangler/dry-run",
+    "test": "vitest run",
+    "test:coverage": "vitest run --coverage",
+    "test:workers": "vitest run --config vitest.workers.config.ts",
+    "test:dist": "node scripts/test-dist-smoke.mjs",
+    "changeset": "changeset",
+    "version-packages": "changeset version",
+    "release": "pnpm run check && changeset publish",
+    "check": "pnpm run lint && pnpm run build && pnpm run typecheck && pnpm run check:edge && pnpm run test && pnpm run test:workers && pnpm run test:dist && pnpm run check:packages && pnpm run check:example"
+  },
+  "devDependencies": {
+    "@arethetypeswrong/cli": "^0.18.6",
+    "@biomejs/biome": "^2.6.11",
+    "@changesets/cli": "^3.2.0",
+    "@cloudflare/vitest-plugin": "^1.12.1",
+    "@vitest/coverage-v8": "4.1.12",
+    "publint": "^0.3.25",
+    "tsdown": "^0.23.10",
+    "typescript": "^6.0.2",
+    "vitest": "^4.1.0",
+    "wrangler": "^4.175.0"
+  }
+}

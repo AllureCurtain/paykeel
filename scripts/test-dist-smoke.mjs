@@ -1,0 +1,88 @@
+import assert from "node:assert/strict";
+
+async function main() {
+  // Load actual built ESM dist/ bundles directly (no Vite/Vitest alias shims)
+  // so Node's real package `exports` map resolution is exercised across @paykeel/*.
+  const root = await import("../packages/paykeel/dist/index.js");
+  const core = await import("../packages/paykeel/dist/core.js");
+  const stripe = await import("../packages/paykeel/dist/stripe.js");
+  const creem = await import("../packages/paykeel/dist/creem.js");
+  const alipay = await import("../packages/paykeel/dist/alipay.js");
+  const wechat = await import("../packages/paykeel/dist/wechat.js");
+  const adapters = await import("../packages/paykeel/dist/adapters.js");
+  const testing = await import("../packages/paykeel/dist/testing.js");
+  const coreInternal = await import("../packages/core/dist/internal/index.js");
+
+  assert.equal(typeof root.createPaymentClient, "function");
+  assert.equal(typeof core.createPaymentClient, "function");
+  assert.equal(root.createPaymentClient, core.createPaymentClient);
+  assert.equal(typeof root.edgeFetchRaw, "function");
+  assert.equal(typeof stripe.createStripeProvider, "function");
+  assert.equal(typeof creem.createCreemProvider, "function");
+  assert.equal(typeof alipay.createAlipayProvider, "function");
+  assert.equal(typeof wechat.createWechatPayProvider, "function");
+  assert.equal(typeof adapters.createWebhookHandler, "function");
+  assert.equal(typeof adapters.createHonoWebhookHandler, "function");
+  assert.equal(typeof testing.MockProvider, "function");
+  assert.equal(typeof coreInternal.hmacSha256Sign, "function");
+  assert.equal(typeof coreInternal.rsaVerifySha256, "function");
+  assert.equal(typeof coreInternal.formatRfc3339CstTimestamp, "function");
+  assert.equal(typeof coreInternal.clearWebCryptoKeyCache, "function");
+
+  // Verify providers construct cleanly and expose frozen capability matrices without Node APIs.
+  assert.equal(Object.isFrozen(stripe.STRIPE_CAPABILITIES), true);
+  assert.equal(Object.isFrozen(creem.CREEM_CAPABILITIES), true);
+  assert.equal(Object.isFrozen(alipay.ALIPAY_CAPABILITIES), true);
+  assert.equal(Object.isFrozen(wechat.WECHATPAY_CAPABILITIES), true);
+
+  // End-to-end MockProvider + createPaymentClient + webhook adapter + getRefund smoke test.
+  const mock = new testing.MockProvider({ name: "wechat" });
+  const client = root.createPaymentClient(mock);
+  const session = await client.createCheckout({
+    orderId: "ord_smoke_1",
+    money: { amount: 1990, currency: "CNY" },
+    subject: "Dist Smoke Order",
+    mode: "qrcode",
+  });
+  assert.equal(session.mode, "qrcode");
+  assert.ok(session.qrCodeUrl);
+
+  const paidEvent = mock.completeOrder("ord_smoke_1");
+  const signedReq = await mock.createSignedWebhookRequest(paidEvent);
+  const seen = [];
+  const handler = adapters.createWebhookHandler({
+    provider: client,
+    onEvent: async (evt) => {
+      seen.push(evt.eventId);
+    },
+  });
+  const res = await handler(signedReq);
+  assert.equal(res.status, 200);
+  assert.deepEqual(await res.json(), { code: "SUCCESS", message: "OK" });
+  assert.deepEqual(seen, [paidEvent.eventId]);
+
+  await client.refund({
+    orderId: "ord_smoke_1",
+    refundId: "ref_smoke_1",
+    money: { amount: 500, currency: "CNY" },
+  });
+  const fetchedRefund = await client.getRefund({ refundId: "ref_smoke_1" });
+  assert.equal(fetchedRefund.money.amount, 500);
+  assert.equal(fetchedRefund.status, "succeeded");
+
+  // Verify createPaymentClient rejects structurally incomplete objects at runtime.
+  assert.throws(() => root.createPaymentClient({ name: "broken" }), root.isPaymentError);
+
+  // Verify timestamp formatting drops fractional seconds.
+  assert.equal(
+    coreInternal.formatRfc3339CstTimestamp(new Date("2026-12-17T02:00:00.999Z"), "wechat"),
+    "2026-12-17T10:00:00+08:00",
+  );
+
+  console.log("Dist ESM smoke test passed (all 8 public subpaths + @paykeel/core/internal).");
+}
+
+main().catch((error) => {
+  console.error("Dist ESM smoke test failed:", error);
+  process.exit(1);
+});

@@ -1,0 +1,32 @@
+# Paykeel
+
+> Edge-native, zero-Node-dependency TypeScript unified payment SDK built exclusively on Web Standard APIs (`fetch` + `crypto.subtle`). Runs natively on Cloudflare Workers (without `nodejs_compat`), Vercel Edge, Deno, Bun, and Node.js 20+. Direct official integrations for Stripe, Creem, Alipay OpenAPI V3, and WeChat Pay APIv3.
+
+## Packages & Subpath Exports
+
+- `paykeel` / `paykeel/core`: Core client factory (`createPaymentClient`), `PaymentError` (`unauthorized` | `forbidden` | `validation` | `unsupported` | `not_found` | `conflict` | `rate_limited` | `signature_invalid` | `provider_error` | `network_error`), HTTP helpers (`edgeFetch`, `edgeFetchRaw`), money helpers (`normalizeMoney`, `assertMinorUnitAmount`), and unified contracts (`PaymentProvider` including `getRefund`).
+- `paykeel/stripe`: Direct Stripe REST + `Stripe-Signature` HMAC-SHA256 provider (`createStripeProvider`, `STRIPE_CAPABILITIES`).
+- `paykeel/creem`: Direct Creem MoR REST + `creem-signature` HMAC-SHA256 provider (`createCreemProvider`, `CREEM_CAPABILITIES`).
+- `paykeel/alipay`: Direct Alipay OpenAPI V3 REST + RSA2 (`ALIPAY-SHA256withRSA`) provider (`createAlipayProvider`, `ALIPAY_CAPABILITIES`, `fenToYuan`, `yuanToFen`, `formatAlipayCstTimestamp`).
+- `paykeel/wechat`: Direct WeChat Pay APIv3 REST + WeChat Pay Public Key (`PUB_KEY_ID_...`) / X.509 certificate RSA-SHA256 + `AEAD_AES_256_GCM` provider (`createWechatPayProvider`, `WECHATPAY_CAPABILITIES`).
+- `paykeel/adapters`: Zero-dependency webhook handlers (`createWebhookHandler`, `createHonoWebhookHandler`, `createTanStackWebhookHandler`, `createNextWebhookHandler`) with sanitized public error responses and provider-specific ACKs (`"success"` plain text for Alipay, JSON `{ "code": "SUCCESS", "message": "OK" }` for WeChat Pay, JSON `{ "received": true }` for Stripe/Creem).
+- `paykeel/testing`: Offline `MockProvider` with capability emulation, fault injection (`failNext`), `getRefund`, and real WebCrypto HMAC webhook request signing.
+
+## Critical Integration Rules
+
+- Monetary amounts MUST be positive safe integers in minor units (`cents` / `fen`), e.g. `{ amount: 1990, currency: "USD" }`. (`money` and `subject` are optional for catalog-driven `productId` checkouts on Stripe and Creem.)
+- Never auto-retry write operations (`createCheckout`, `refund`, `closeOrder`, `cancelSubscription`) when `isPaymentError(err) && err.isWriteUnknown === true`; reconcile via `getOrder()` or `getRefund()` first.
+- Pass the untouched Web Standard `Request` directly to `verifyAndParseWebhook` / `createWebhookHandler` without calling `request.json()` beforehand.
+- Deduplicate normalized webhook events in your database by `(event.provider, event.eventId)`.
+- On Alipay and WeChat Pay, `CheckoutSession.providerOrderId` is `undefined` until settlement; query pending orders by `orderId`.
+
+## Documentation Map
+
+- `AGENTS.md`: AI Coding Agent integration rules and offline `MockProvider` testing recipe.
+- `docs/guides/cloudflare-waf.md`: Cloudflare Workers custom domain & WAF Skip rule setup for China callbacks (WeChat Pay & Alipay).
+- `docs/guides/sandbox-testing.md`: Real sandbox/gateway verification checklist and runnable smoke scripts.
+- `docs/providers/stripe.md`: Stripe REST & webhook setup.
+- `docs/providers/creem.md`: Creem MoR setup & mode mapping (`prod` / `test`).
+- `docs/providers/alipay.md`: Alipay OpenAPI V3 RSA2 & sandbox setup.
+- `docs/providers/wechat.md`: WeChat Pay APIv3 & `PUB_KEY_ID_` public key setup.
+- `examples/cloudflare-worker/src/index.ts`: End-to-end 4-provider Cloudflare Worker + Hono example with Bearer-protected management routes.

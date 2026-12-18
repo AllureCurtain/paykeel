@@ -1,0 +1,89 @@
+{
+  "name": "paykeel",
+  "version": "0.1.0",
+  "description": "Edge-native, zero-Node-dependency unified payment SDK for Stripe, Creem, Alipay V3, and WeChat Pay V3.",
+  "license": "MIT",
+  "author": "Paykeel Contributors",
+  "homepage": "https://github.com/AllureCurtain/paykeel#readme",
+  "bugs": {
+    "url": "https://github.com/AllureCurtain/paykeel/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/AllureCurtain/paykeel.git",
+    "directory": "packages/paykeel"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "type": "module",
+  "sideEffects": false,
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "keywords": [
+    "payments",
+    "stripe",
+    "creem",
+    "alipay",
+    "wechat-pay",
+    "cloudflare-workers",
+    "edge",
+    "webcrypto",
+    "typescript"
+  ],
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./core": {
+      "types": "./dist/core.d.ts",
+      "default": "./dist/core.js"
+    },
+    "./stripe": {
+      "types": "./dist/stripe.d.ts",
+      "default": "./dist/stripe.js"
+    },
+    "./creem": {
+      "types": "./dist/creem.d.ts",
+      "default": "./dist/creem.js"
+    },
+    "./alipay": {
+      "types": "./dist/alipay.d.ts",
+      "default": "./dist/alipay.js"
+    },
+    "./wechat": {
+      "types": "./dist/wechat.d.ts",
+      "default": "./dist/wechat.js"
+    },
+    "./adapters": {
+      "types": "./dist/adapters.d.ts",
+      "default": "./dist/adapters.js"
+    },
+    "./testing": {
+      "types": "./dist/testing.d.ts",
+      "default": "./dist/testing.js"
+    }
+  },
+  "dependencies": {
+    "@paykeel/core": "workspace:*",
+    "@paykeel/provider-stripe": "workspace:*",
+    "@paykeel/provider-creem": "workspace:*",
+    "@paykeel/provider-alipay": "workspace:*",
+    "@paykeel/provider-wechat": "workspace:*",
+    "@paykeel/adapters": "workspace:*",
+    "@paykeel/testing": "workspace:*"
+  },
+  "scripts": {
+    "build": "tsdown",
+    "typecheck": "tsc --noEmit"
+  }
+}

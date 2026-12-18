@@ -1,0 +1,58 @@
+name: Bug Report
+description: Report a defect in Paykeel core, a payment provider, an adapter, or MockProvider.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: >
+        **Security Reminder:** Never paste live API keys, private keys (PEM), webhook secrets, or real customer payment payloads. For security vulnerabilities, use **Security -> Advisories -> Report a vulnerability** instead.
+  - type: dropdown
+    id: package
+    attributes:
+      label: Affected package
+      options:
+        - paykeel (umbrella)
+        - "@paykeel/core"
+        - "@paykeel/provider-stripe"
+        - "@paykeel/provider-creem"
+        - "@paykeel/provider-alipay"
+        - "@paykeel/provider-wechat"
+        - "@paykeel/adapters"
+        - "@paykeel/testing"
+    validations:
+      required: true
+  - type: dropdown
+    id: runtime
+    attributes:
+      label: Runtime environment
+      options:
+        - Cloudflare Workers (workerd, no nodejs_compat)
+        - Cloudflare Workers (with nodejs_compat)
+        - Vercel Edge
+        - Node.js 20+
+        - Bun
+        - Deno
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Paykeel version
+      placeholder: "0.1.0"
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: Describe the bug
+      description: Clear summary of expected vs. actual behavior (include PaymentError.code and isWriteUnknown if applicable).
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal reproduction
+      description: Minimal code snippet or redacted HTTP/webhook fixture.
+      render: ts
+    validations:
+      required: true

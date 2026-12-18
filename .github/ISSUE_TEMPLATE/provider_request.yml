@@ -1,0 +1,22 @@
+name: Feature or Provider Request
+description: Propose a new payment capability, framework adapter, or edge-native provider.
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Problem & use case
+      description: Describe what workflow or payment provider you need and why.
+    validations:
+      required: true
+  - type: textarea
+    id: api-docs
+    attributes:
+      label: Official API / webhook documentation
+      description: Link official REST API and webhook signature verification docs (must be implementable using pure Web Standard fetch + crypto.subtle).
+  - type: checkboxes
+    id: edge-compat
+    attributes:
+      label: Edge-native constraints
+      options:
+        - label: Provider supports standard HTTPS REST + WebCrypto-compatible signing (HMAC / RSA / ECDSA / AES-GCM) without requiring Node-only native addons.

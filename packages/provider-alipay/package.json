@@ -1,0 +1,44 @@
+{
+  "name": "@paykeel/provider-alipay",
+  "version": "0.1.0",
+  "description": "Edge-native Alipay OpenAPI V3 provider for Paykeel using pure Web Standard fetch and WebCrypto RSA2.",
+  "license": "MIT",
+  "author": "Paykeel Contributors",
+  "homepage": "https://github.com/AllureCurtain/paykeel#readme",
+  "bugs": {
+    "url": "https://github.com/AllureCurtain/paykeel/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/AllureCurtain/paykeel.git",
+    "directory": "packages/provider-alipay"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "type": "module",
+  "sideEffects": false,
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "dependencies": {
+    "@paykeel/core": "workspace:*"
+  },
+  "scripts": {
+    "build": "tsdown",
+    "typecheck": "tsc --noEmit"
+  }
+}

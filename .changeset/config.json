@@ -1,0 +1,22 @@
+{
+  "$schema": "https://unpkg.com/@changesets/config@3.2.0/schema.json",
+  "changelog": "@changesets/cli/changelog",
+  "commit": false,
+  "fixed": [
+    [
+      "@paykeel/core",
+      "@paykeel/provider-stripe",
+      "@paykeel/provider-creem",
+      "@paykeel/provider-alipay",
+      "@paykeel/provider-wechat",
+      "@paykeel/adapters",
+      "@paykeel/testing",
+      "paykeel"
+    ]
+  ],
+  "linked": [],
+  "access": "public",
+  "baseBranch": "main",
+  "updateInternalDependencies": "patch",
+  "ignore": ["@paykeel/example-cloudflare-worker"]
+}

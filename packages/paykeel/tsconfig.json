@@ -1,0 +1,24 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "paths": {
+      "@paykeel/core": ["./../core/src/index.ts"],
+      "@paykeel/provider-stripe": ["./../provider-stripe/src/index.ts"],
+      "@paykeel/provider-creem": ["./../provider-creem/src/index.ts"],
+      "@paykeel/provider-alipay": ["./../provider-alipay/src/index.ts"],
+      "@paykeel/provider-wechat": ["./../provider-wechat/src/index.ts"],
+      "@paykeel/adapters": ["./../adapters/src/index.ts"],
+      "@paykeel/testing": ["./../testing/src/index.ts"],
+      "paykeel": ["./src/index.ts"],
+      "paykeel/core": ["./src/core.ts"],
+      "paykeel/stripe": ["./src/stripe.ts"],
+      "paykeel/creem": ["./src/creem.ts"],
+      "paykeel/alipay": ["./src/alipay.ts"],
+      "paykeel/wechat": ["./src/wechat.ts"],
+      "paykeel/adapters": ["./src/adapters.ts"],
+      "paykeel/testing": ["./src/testing.ts"]
+    }
+  },
+  "include": ["src/**/*.ts", "test/**/*.ts"]
+}

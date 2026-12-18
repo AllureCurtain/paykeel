@@ -1,0 +1,291 @@
+import { PaymentError } from "@paykeel/core";
+import { describe, expect, it } from "vitest";
+import {
+  createMockWebhookRequest,
+  MOCK_WEBHOOK_SIGNATURE_HEADER,
+  MockProvider,
+} from "../src/index.js";
+
+describe("@paykeel/testing — MockProvider & signed webhook suite", () => {
+  it("completes full checkout -> signed webhook -> order query -> idempotent partial/full refund flow", async () => {
+    const clockMs = Date.parse("2026-12-16T12:00:00.000Z");
+    const provider = new MockProvider({
+      webhookSecret: "whsec_unit_test_123",
+      now: () => clockMs,
+    });
+
+    const checkout = await provider.createCheckout({
+      orderId: "ord_1001",
+      money: { amount: 5000, currency: "usd" },
+      subject: "Pro Plan Credits",
+      mode: "redirect",
+      metadata: { userId: "usr_42" },
+    });
+
+    expect(checkout.mode).toBe("redirect");
+    expect(checkout.checkoutUrl).toContain(checkout.providerOrderId);
+
+    const pending = await provider.getOrder({ orderId: "ord_1001" });
+    expect(pending.status).toBe("pending");
+    expect(pending.money).toEqual({ amount: 5000, currency: "USD" });
+
+    // Simulate payment completion & signed webhook delivery
+    const paidEvent = provider.completeOrder("ord_1001");
+    const webhookReq = await provider.createSignedWebhookRequest(paidEvent);
+    const verifiedEvent = await provider.verifyAndParseWebhook(webhookReq);
+
+    expect(verifiedEvent.type).toBe("payment.succeeded");
+    expect(verifiedEvent.orderId).toBe("ord_1001");
+    expect(verifiedEvent.amount).toBe(5000);
+    expect(verifiedEvent.currency).toBe("USD");
+    expect(verifiedEvent.metadata).toEqual({ userId: "usr_42" });
+
+    // Partial refund #1 + idempotent replay with exact same refundId
+    const refund1 = await provider.refund({
+      refundId: "ref_1001_a",
+      orderId: "ord_1001",
+      money: { amount: 2000, currency: "USD" },
+    });
+    expect(refund1.status).toBe("succeeded");
+
+    const replayRefund1 = await provider.refund({
+      refundId: "ref_1001_a",
+      orderId: "ord_1001",
+      money: { amount: 2000, currency: "USD" },
+    });
+    expect(replayRefund1.providerRefundId).toBe(refund1.providerRefundId);
+
+    // Conflicting reuse of same refundId with different amount must fail with 'conflict'
+    await expect(
+      provider.refund({
+        refundId: "ref_1001_a",
+        orderId: "ord_1001",
+        money: { amount: 1500, currency: "USD" },
+      }),
+    ).rejects.toMatchObject({ code: "conflict" });
+
+    // Over-refund must fail with 'validation'
+    await expect(
+      provider.refund({
+        refundId: "ref_1001_over",
+        orderId: "ord_1001",
+        money: { amount: 3001, currency: "USD" },
+      }),
+    ).rejects.toMatchObject({ code: "validation" });
+
+    const afterPartial = await provider.getOrder({ providerOrderId: checkout.providerOrderId });
+    expect(afterPartial.status).toBe("partially_refunded");
+    expect(afterPartial.refundedAmount).toBe(2000);
+
+    // Remaining refund transitions order to terminal 'refunded'
+    await provider.refund({
+      refundId: "ref_1001_b",
+      orderId: "ord_1001",
+      money: { amount: 3000, currency: "USD" },
+    });
+    const afterFull = await provider.getOrder({ orderId: "ord_1001" });
+    expect(afterFull.status).toBe("refunded");
+    expect(afterFull.refundedAmount).toBe(5000);
+
+    // Query refund by merchant refundId and providerRefundId
+    const byId = await provider.getRefund({ refundId: "ref_1001_a" });
+    expect(byId.providerRefundId).toBe(refund1.providerRefundId);
+    expect(byId.money).toEqual({ amount: 2000, currency: "USD" });
+
+    const byProviderId = await provider.getRefund({
+      providerRefundId: refund1.providerRefundId,
+    });
+    expect(byProviderId.refundId).toBe("ref_1001_a");
+
+    await expect(provider.getRefund({ refundId: "ref_missing" })).rejects.toMatchObject({
+      code: "not_found",
+    });
+
+    provider.failNext("getRefund", "network_error");
+    await expect(provider.getRefund({ refundId: "ref_1001_a" })).rejects.toMatchObject({
+      code: "network_error",
+      isWriteUnknown: false,
+    });
+  });
+
+  it("supports catalog-driven productId checkouts without money/subject and omits client_params mode", async () => {
+    const provider = new MockProvider();
+    expect(provider.capabilities.checkoutModes).toEqual(["redirect", "qrcode", "jsapi", "h5"]);
+
+    const session = await provider.createCheckout({
+      orderId: "ord_catalog_1",
+      productId: "prod_123",
+    });
+    expect(session.checkoutUrl).toBeDefined();
+    const order = await provider.getOrder({ orderId: "ord_catalog_1" });
+    expect(order.money.amount).toBeGreaterThan(0);
+
+    // Optional returnUrl in createPortalSession
+    const portal = await provider.createPortalSession({ customerId: "cus_catalog_1" });
+    expect(portal.url).toContain("cus_catalog_1");
+  });
+
+  it("separates cancelAtPeriodEnd boolean from terminal canceled subscription status", async () => {
+    const provider = new MockProvider();
+    const session = await provider.createCheckout({
+      orderId: "ord_sub_1",
+      money: { amount: 2900, currency: "USD" },
+      subject: "Monthly Pro",
+      paymentType: "subscription",
+      interval: "month",
+      customerId: "cus_99",
+    });
+
+    const order = await provider.getOrder({ providerOrderId: session.providerOrderId });
+    expect(order.subscriptionId).toBeDefined();
+
+    const scheduled = await provider.cancelSubscription({
+      subscriptionId: order.subscriptionId!,
+      cancelAtPeriodEnd: true,
+    });
+    expect(scheduled.status).toBe("active");
+    expect(scheduled.cancelAtPeriodEnd).toBe(true);
+
+    const immediate = await provider.cancelSubscription({
+      subscriptionId: order.subscriptionId!,
+      cancelAtPeriodEnd: false,
+    });
+    expect(immediate.status).toBe("canceled");
+    expect(immediate.cancelAtPeriodEnd).toBe(false);
+
+    // Calling cancelAtPeriodEnd on an already-canceled subscription must keep cancelAtPeriodEnd=false
+    const stillCanceled = await provider.cancelSubscription({
+      subscriptionId: order.subscriptionId!,
+      cancelAtPeriodEnd: true,
+    });
+    expect(stillCanceled.status).toBe("canceled");
+    expect(stillCanceled.cancelAtPeriodEnd).toBe(false);
+  });
+
+  it("enforces capability gating and fault injection", async () => {
+    const alipayLikeMock = new MockProvider({
+      name: "alipay-mock",
+      capabilities: {
+        checkoutModes: ["qrcode", "redirect"],
+        subscription: false,
+        customerPortal: false,
+      },
+    });
+
+    await expect(
+      alipayLikeMock.createCheckout({
+        orderId: "ord_sub_fail",
+        money: { amount: 1000, currency: "CNY" },
+        subject: "Unsupported Sub",
+        paymentType: "subscription",
+      }),
+    ).rejects.toMatchObject({ code: "unsupported", provider: "alipay-mock" });
+
+    await expect(
+      alipayLikeMock.createPortalSession({
+        customerId: "cus_1",
+        returnUrl: "https://app.test/account",
+      }),
+    ).rejects.toMatchObject({ code: "unsupported", provider: "alipay-mock" });
+
+    alipayLikeMock.failNext("createCheckout", "network_error");
+    await expect(
+      alipayLikeMock.createCheckout({
+        orderId: "ord_timeout",
+        money: { amount: 1000, currency: "CNY" },
+        subject: "QR Order",
+        mode: "qrcode",
+      }),
+    ).rejects.toMatchObject({
+      code: "network_error",
+      isWriteUnknown: true,
+    });
+  });
+
+  it("rejects tampered webhook bodies, wrong secrets, and replay window violations", async () => {
+    const baseMs = Date.parse("2026-12-16T15:00:00.000Z");
+    const provider = new MockProvider({
+      webhookSecret: "whsec_real_secret",
+      webhookToleranceSeconds: 300,
+      now: () => baseMs,
+    });
+
+    // Wrong secret
+    const wrongSecretReq = await createMockWebhookRequest({
+      event: {
+        eventId: "evt_bad_1",
+        provider: "mock",
+        type: "payment.succeeded",
+        occurredAt: new Date(baseMs).toISOString(),
+        metadata: {},
+        raw: {},
+      },
+      secret: "whsec_wrong_secret",
+      timestampSeconds: Math.floor(baseMs / 1000),
+    });
+    await expect(provider.verifyAndParseWebhook(wrongSecretReq)).rejects.toThrowError(PaymentError);
+    await expect(
+      provider.verifyAndParseWebhook({
+        headers: {
+          [MOCK_WEBHOOK_SIGNATURE_HEADER]: wrongSecretReq.headers.get(
+            MOCK_WEBHOOK_SIGNATURE_HEADER,
+          )!,
+        },
+        rawBody: '{"eventId":"evt_tampered","type":"payment.succeeded"}',
+      }),
+    ).rejects.toMatchObject({ code: "signature_invalid" });
+
+    // Stale replay timestamp (10 minutes old > 300s tolerance)
+    const staleReq = await createMockWebhookRequest({
+      event: {
+        eventId: "evt_stale_1",
+        provider: "mock",
+        type: "payment.succeeded",
+        occurredAt: new Date(baseMs).toISOString(),
+        metadata: {},
+        raw: {},
+      },
+      secret: "whsec_real_secret",
+      timestampSeconds: Math.floor(baseMs / 1000) - 600,
+    });
+    const staleReqClone = staleReq.clone();
+    await expect(provider.verifyAndParseWebhook(staleReq)).rejects.toMatchObject({
+      code: "signature_invalid",
+    });
+
+    // Malformed non-hex v1 throws signature_invalid (not validation)
+    await expect(
+      provider.verifyAndParseWebhook({
+        headers: {
+          [MOCK_WEBHOOK_SIGNATURE_HEADER]: `t=${Math.floor(baseMs / 1000)},v1=not-hex!`,
+        },
+        rawBody: "{}",
+      }),
+    ).rejects.toMatchObject({ code: "signature_invalid" });
+
+    // webhookToleranceSeconds === 0 disables replay window checks (parity with Stripe/WeChat)
+    const noReplayLimit = new MockProvider({
+      webhookSecret: "whsec_real_secret",
+      webhookToleranceSeconds: 0,
+      now: () => baseMs,
+    });
+    const acceptedStale = await noReplayLimit.verifyAndParseWebhook(staleReqClone);
+    expect(acceptedStale.eventId).toBe("evt_stale_1");
+
+    // Trimmed orderId & refundId behave identically to real providers
+    const trimmedSession = await noReplayLimit.createCheckout({
+      orderId: "  ord_trim_1  ",
+      money: { amount: 500, currency: "USD" },
+      subject: "Trimmed",
+    });
+    expect(trimmedSession.orderId).toBe("ord_trim_1");
+    noReplayLimit.completeOrder("ord_trim_1");
+    const trimmedRefund = await noReplayLimit.refund({
+      orderId: " ord_trim_1 ",
+      refundId: " ref_trim_1 ",
+      money: { amount: 500, currency: "USD" },
+    });
+    expect(trimmedRefund.refundId).toBe("ref_trim_1");
+    expect((await noReplayLimit.getRefund({ refundId: "ref_trim_1" })).refundId).toBe("ref_trim_1");
+  });
+});

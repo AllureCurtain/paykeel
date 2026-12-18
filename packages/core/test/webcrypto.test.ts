@@ -1,0 +1,264 @@
+import { describe, expect, it, vi } from "vitest";
+import { PaymentError } from "../src/index.js";
+import {
+  aes256GcmDecrypt,
+  bytesToHex,
+  bytesToUtf8,
+  clearWebCryptoKeyCache,
+  formatRfc3339CstTimestamp,
+  hexToBytes,
+  hmacSha256Sign,
+  hmacSha256Verify,
+  rsaSignSha256,
+  rsaVerifySha256,
+  timingSafeEqual,
+} from "../src/internal/index.js";
+
+// Golden vectors generated directly via OpenSSL 4.1.1 & Go stdlib crypto/cipher.NewGCM
+const RSA_PKCS8_PEM = `-----BEGIN PRIVATE KEY-----
+MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQDi2tUn4RbNRbmH
+fHj2kdzDAXjBbiSWZDJtsZOo8l2OxEYKQj0yd8IUClxvIefMyjq894YHbQAehTDr
+gEDWAXbzZa1ZgDpkFCxAkBBXyKiCcrbLfn0KYxNq3BTHdDSxbhBzcNk40SmnfMxN
+FCW6jsqKpDV5+xZncmBsbxa6hLchYUjzoctQKQ8u/2sX5c16RjUxInJQfpkCbep0
+M/iAt8QnrzEK7SPux7orcjeTzm/u9ZmyUGNYRft1Yk/c9SrrhheolUzP12RpPU7H
+UFE58JP092Ykz/2cRZu/Nw5F4dBytkXA0QYXBGfQ+g/NJVxi3HI4DVqBoUsGTPjf
+SCCfdJqrAgMBAAECggEAE3Vs4kJS9+Gas+3v3EqPsqRuLL1bYxEOKE2amlvLvaLF
+VTzwTeNq4NgwrJGudekE18+tjfaCE5weIZ07MoAmqWMX1v0CRTJbx1/0HuuF1Mat
+OlBLvnfYIwrkt2UW3f9QZu6Pm2mJlqXESnpHcDSuV+0U7zUj61Sqw7JVs0MOCE1M
+IQtbFPpxyVVW/AnM/FAqxUe7VhNUhMiJCX5UpsoAdXGb7A5g3vPBx8x4ugYRFLQq
+9t9SjzFqmVcMeFy32Et8nx/re1mhkA3e+OEQOpzajp+3ZL1t3z6ij6PRI8iGFrcX
+kCuX5RQCYJqRs/DW30r+Y0Lj17o1Mn9dOyvbdw+gUQKBgQD0/O/H0axFw5reUh58
+6ScsnIM3Jx8kY+3j3aw0x5u62N+FB7oSwn1tAADe/d59TJf7HrluM5hcvVwRaaCS
+8mxvcEbq4iZVyjKphbYronhG+c4qnGx20+MUVPHYBAAiv9z5C3JN7dZ3tTN84foq
+YcJOKnV+0vgHaK53hZ93/RuEsQKBgQDtDTzy4Tc8aq5grFTw+XH1AEEeWAsREJLu
+ytah2+rdgFrkYf+5hG0PammOwUzdw82X4WF5gMKT3mhMjIz8HRtYiynPO881TG+g
+yDE95tdm8Im1AuAMjAWjKK0kmzMhsxF7jn61NzuUOj53Hcit42qforMQLxSDUOe4
+6B/9Fz5cGwKBgHErTpCdmNj5TNcaVB8bjQ8clbiqh8ZFqySxx9TxyEx91nMbaKc1
+1L6/W6em2lpDQYmtXbc8ekuM5bTdeGGpPtITqY7jPRYwO0r4C3kIqksPJl+ktq4F
+n0ZLHxTMdEuZGbipwvmgvou51rj/opJlal61WmVli1HQ15c60Lma4FVhAoGBAJsM
+l5r9eFWKKbiNv5lGbyUjH3SrfcGRp6mM/sorv/lVZR4Qg2VimrsEjTqUcKR019rJ
+zinc8Ggrhuja3bRhjWtiytwDcMqZzkHJ73tfq/Bm0IuW79kFFQLdLjLNWKpoJ707
+POFm2Q9g8U6UKpiiMTFtB9ZEFRS3LHmjSpkORPmVAoGAAR8aXkvj26MXnpUaQDwG
+qlBkjSx6g1MYGWq/cpZHRBwgZ2XJsUUkPpdA3Yun+HTzfBRqBdguswkKolpEsZmX
+cPE+rL5C+xmHzt11/0uaQ21ghfJRhqfqk5KKvL/9Tvay3vb/pRfhrpn/HoSuAgze
+fOo71hmjbeYAl5AzGPAhF94=
+-----END PRIVATE KEY-----`;
+
+const RSA_PKCS1_PEM = `-----BEGIN RSA PRIVATE KEY-----
+MIIEowIBAAKCAQEA4trVJ+EWzUW5h3x49pHcwwF4wW4klmQybbGTqPJdjsRGCkI9
+MnfCFApcbyHnzMo6vPeGB20AHoUw64BA1gF282WtWYA6ZBQsQJAQV8iognK2y359
+CmMTatwUx3Q0sW4Qc3DZONEpp3zMTRQluo7KiqQ1efsWZ3JgbG8WuoS3IWFI86HL
+UCkPLv9rF+XNekY1MSJyUH6ZAm3qdDP4gLfEJ68xCu0j7se6K3I3k85v7vWZslBj
+WEX7dWJP3PUq64YXqJVMz9dkaT1Ox1BROfCT9PdmJM/9nEWbvzcOReHQcrZFwNEG
+FwRn0PoPzSVcYtxyOA1agaFLBkz430ggn3SaqwIDAQABAoIBABN1bOJCUvfhmrPt
+79xKj7Kkbiy9W2MRDihNmppby72ixVU88E3jauDYMKyRrnXpBNfPrY32ghOcHiGd
+OzKAJqljF9b9AkUyW8df9B7rhdTGrTpQS7532CMK5LdlFt3/UGbuj5tpiZalxEp6
+R3A0rlftFO81I+tUqsOyVbNDDghNTCELWxT6cclVVvwJzPxQKsVHu1YTVITIiQl+
+VKbKAHVxm+wOYN7zwcfMeLoGERS0KvbfUo8xaplXDHhct9hLfJ8f63tZoZAN3vjh
+EDqc2o6ft2S9bd8+oo+j0SPIhha3F5Arl+UUAmCakbPw1t9K/mNC49e6NTJ/XTsr
+23cPoFECgYEA9Pzvx9GsRcOa3lIefOknLJyDNycfJGPt492sNMebutjfhQe6EsJ9
+bQAA3v3efUyX+x65bjOYXL1cEWmgkvJsb3BG6uImVcoyqYW2K6J4RvnOKpxsdtPj
+FFTx2AQAIr/c+QtyTe3Wd7UzfOH6KmHCTip1ftL4B2iud4Wfd/0bhLECgYEA7Q08
+8uE3PGquYKxU8Plx9QBBHlgLERCS7srWodvq3YBa5GH/uYRtD2ppjsFM3cPNl+Fh
+eYDCk95oTIyM/B0bWIspzzvPNUxvoMgxPebXZvCJtQLgDIwFoyitJJszIbMRe45+
+tTc7lDo+dx3IreNqn6KzEC8Ug1DnuOgf/Rc+XBsCgYBxK06QnZjY+UzXGlQfG40P
+HJW4qofGRaskscfU8chMfdZzG2inNdS+v1unptpaQ0GJrV23PHpLjOW03XhhqT7S
+E6mO4z0WMDtK+At5CKpLDyZfpLauBZ9GSx8UzHRLmRm4qcL5oL6Luda4/6KSZWpe
+tVplZYtR0NeXOtC5muBVYQKBgQCbDJea/XhViim4jb+ZRm8lIx90q33BkaepjP7K
+K7/5VWUeEINlYpq7BI06lHCkdNfayc4p3PBoK4bo2t20YY1rYsrcA3DKmc5Bye97
+X6vwZtCLlu/ZBRUC3S4yzViqaCe9OzzhZtkPYPFOlCqYojExbQfWRBUUtyx5o0qZ
+DkT5lQKBgAEfGl5L49ujF56VGkA8BqpQZI0seoNTGBlqv3KWR0QcIGdlybFFJD6X
+QN2Lp/h083wUagXYLrMJCqJaRLGZl3DxPqy+QvsZh87ddf9LmkNtYIXyUYan6pOS
+iry//U72st72/6UX4a6Z/x6ErgIM3nzqO9YZo23mAJeQMxjwIRfe
+-----END RSA PRIVATE KEY-----`;
+
+const RSA_SPKI_PEM = `-----BEGIN PUBLIC KEY-----
+MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA4trVJ+EWzUW5h3x49pHc
+wwF4wW4klmQybbGTqPJdjsRGCkI9MnfCFApcbyHnzMo6vPeGB20AHoUw64BA1gF2
+82WtWYA6ZBQsQJAQV8iognK2y359CmMTatwUx3Q0sW4Qc3DZONEpp3zMTRQluo7K
+iqQ1efsWZ3JgbG8WuoS3IWFI86HLUCkPLv9rF+XNekY1MSJyUH6ZAm3qdDP4gLfE
+J68xCu0j7se6K3I3k85v7vWZslBjWEX7dWJP3PUq64YXqJVMz9dkaT1Ox1BROfCT
+9PdmJM/9nEWbvzcOReHQcrZFwNEGFwRn0PoPzSVcYtxyOA1agaFLBkz430ggn3Sa
+qwIDAQAB
+-----END PUBLIC KEY-----`;
+
+const RSA_PKCS1_PUB_PEM = `-----BEGIN RSA PUBLIC KEY-----
+MIIBCgKCAQEA4trVJ+EWzUW5h3x49pHcwwF4wW4klmQybbGTqPJdjsRGCkI9MnfC
+FApcbyHnzMo6vPeGB20AHoUw64BA1gF282WtWYA6ZBQsQJAQV8iognK2y359CmMT
+atwUx3Q0sW4Qc3DZONEpp3zMTRQluo7KiqQ1efsWZ3JgbG8WuoS3IWFI86HLUCkP
+Lv9rF+XNekY1MSJyUH6ZAm3qdDP4gLfEJ68xCu0j7se6K3I3k85v7vWZslBjWEX7
+dWJP3PUq64YXqJVMz9dkaT1Ox1BROfCT9PdmJM/9nEWbvzcOReHQcrZFwNEGFwRn
+0PoPzSVcYtxyOA1agaFLBkz430ggn3SaqwIDAQAB
+-----END RSA PUBLIC KEY-----`;
+
+const RSA_X509_CERT_PEM = `-----BEGIN CERTIFICATE-----
+MIIDHDCCAgSgAwIBAgIUMdVWjCA/TvU3GT5Et4oh/O5sqLYwDQYJKoZIhvcNAQEL
+BQAwLjEaMBgGA1UEAwwRUGF5a2VlbCBUZXN0IENlcnQxEDAOBgNVBAoMB1BheWtl
+ZWwwHhcNMjYxMjE3MDkzODAzWhcNMzYxMjE0MDkzODAzWjAuMRowGAYDVQQDDBFQ
+YXlrZWVsIFRlc3QgQ2VydDEQMA4GA1UECgwHUGF5a2VlbDCCASIwDQYJKoZIhvcN
+AQEBBQADggEPADCCAQoCggEBAOLa1SfhFs1FuYd8ePaR3MMBeMFuJJZkMm2xk6jy
+XY7ERgpCPTJ3whQKXG8h58zKOrz3hgdtAB6FMOuAQNYBdvNlrVmAOmQULECQEFfI
+qIJytst+fQpjE2rcFMd0NLFuEHNw2TjRKad8zE0UJbqOyoqkNXn7FmdyYGxvFrqE
+tyFhSPOhy1ApDy7/axflzXpGNTEiclB+mQJt6nQz+IC3xCevMQrtI+7HuityN5PO
+b+71mbJQY1hF+3ViT9z1KuuGF6iVTM/XZGk9TsdQUTnwk/T3ZiTP/ZxFm783DkXh
+0HK2RcDRBhcEZ9D6D80lXGLccjgNWoGhSwZM+N9IIJ90mqsCAwEAAaMyMDAwHQYD
+VR0OBBYEFKL0C8a6eF7o8PS/wT2aq3R6lTocMA8GA1UdEwEB/wQFMAMBAf8wDQYJ
+KoZIhvcNAQELBQADggEBAC3RSxibJU2Ukn69cgHLvtQuYjpWOUeymMZs5sOgCfud
+GpLTk/DtosImTkDIFRGzkTGp/BNCr6wEUryN+WEsS7cr8mbqE4+x2pcC57AJpW9Y
+8X1lz9Q+FdqrW9gvo8wDe6CPLwj1w1NQm3a5Fpr4Mt9Pq0SCzFeLKoePFSMFh+wJ
+V/BSmZ5CdnLeZYdQ64pIFQatz5+2wu674ubGHtjAnmNqC51HWhXc3lGpxZyjohxo
+1IMwWud7TmXcVJYnSTDozx6Z+W2wxe+NhiNWx85Z7Fn7e5EXLZ2RqcqltXg2ffy3
+PQvNrbw+IJlaIIu70+1fwUKhpWVxydsFjAEXIfdXQSo=
+-----END CERTIFICATE-----`;
+
+const CANONICAL_WECHAT_SIGN_MSG =
+  'POST\n/v3/pay/transactions/native\n1700000000\nnonce_abc123\n{"appid":"wx123","amount":{"total":100}}\n';
+
+const OPENSSL_EXPECTED_SIG_B64 =
+  "d07/OruwHYh3vXecdTUpxUzAmuEDtfvlMPoPUcODnnMOqZ0NLqr6oIqRns7m36KJUQFYjs3p2w+FsXURHikE+nNNUhZ7wWhgjmIt0i6CnwGIw2nGU8/SeMCQq56k6ECodO8LOb+Ot7/nP56gZZnJfDTSw1FZw5mNngUeBRN4/DOpubYjErbOrA53GWY4dhz5H26TA8QQH4+lAySDwhMTjVGAdGQbHORNSPw6IYMNgtPZY5RYlwIZm5K2jkQvIyHTO8Om4evRJDOlhG7sr/0wal8PQ0aBlgiE16/3KGFuQbmgV9vpXU5j3bkziB71YwuzWUZ40DbIMWnp0smMTQGTSw==";
+
+function stripPemHeaders(pem: string): string {
+  return pem
+    .replace(/-----BEGIN [A-Z0-9 ]+-----/g, "")
+    .replace(/-----END [A-Z0-9 ]+-----/g, "")
+    .replace(/\s+/g, "");
+}
+
+describe("@paykeel/core/internal — RSA-SHA256 PKCS#8 / PKCS#1 / bare-Base64 parity with OpenSSL", () => {
+  it("produces deterministic RSASSA-PKCS1-v1_5 SHA-256 signatures identical to OpenSSL across all 4 private key formats", async () => {
+    const barePkcs8 = stripPemHeaders(RSA_PKCS8_PEM);
+    const barePkcs1 = stripPemHeaders(RSA_PKCS1_PEM);
+
+    for (const privKey of [RSA_PKCS8_PEM, RSA_PKCS1_PEM, barePkcs8, barePkcs1]) {
+      const sig = await rsaSignSha256(privKey, CANONICAL_WECHAT_SIGN_MSG, "wechat");
+      expect(sig).toBe(OPENSSL_EXPECTED_SIG_B64);
+    }
+  });
+
+  it("verifies OpenSSL RSA-SHA256 signatures across SPKI PEM, PKCS#1 Public PEM, X.509 CERTIFICATE PEM, and bare Base64 public keys", async () => {
+    const bareSpki = stripPemHeaders(RSA_SPKI_PEM);
+    const barePkcs1Pub = stripPemHeaders(RSA_PKCS1_PUB_PEM);
+
+    for (const pubKey of [
+      RSA_SPKI_PEM,
+      RSA_PKCS1_PUB_PEM,
+      RSA_X509_CERT_PEM,
+      bareSpki,
+      barePkcs1Pub,
+    ]) {
+      expect(
+        await rsaVerifySha256(pubKey, CANONICAL_WECHAT_SIGN_MSG, OPENSSL_EXPECTED_SIG_B64),
+      ).toBe(true);
+      expect(
+        await rsaVerifySha256(
+          pubKey,
+          `${CANONICAL_WECHAT_SIGN_MSG}tampered`,
+          OPENSSL_EXPECTED_SIG_B64,
+        ),
+      ).toBe(false);
+    }
+  });
+
+  it("rejects malformed/truncated X.509 certificates and caches imported CryptoKeys", async () => {
+    const truncatedCert = "-----BEGIN CERTIFICATE-----\nMIIBAg==\n-----END CERTIFICATE-----";
+    await expect(
+      rsaVerifySha256(truncatedCert, CANONICAL_WECHAT_SIGN_MSG, OPENSSL_EXPECTED_SIG_B64, "wechat"),
+    ).rejects.toMatchObject({ code: "validation", provider: "wechat" });
+
+    clearWebCryptoKeyCache();
+    const spy = vi.spyOn(globalThis.crypto.subtle, "importKey");
+    try {
+      await rsaVerifySha256(RSA_X509_CERT_PEM, CANONICAL_WECHAT_SIGN_MSG, OPENSSL_EXPECTED_SIG_B64);
+      const callsAfterFirst = spy.mock.calls.length;
+      await rsaVerifySha256(RSA_X509_CERT_PEM, CANONICAL_WECHAT_SIGN_MSG, OPENSSL_EXPECTED_SIG_B64);
+      expect(spy.mock.calls.length).toBe(callsAfterFirst);
+
+      clearWebCryptoKeyCache();
+      await rsaVerifySha256(RSA_X509_CERT_PEM, CANONICAL_WECHAT_SIGN_MSG, OPENSSL_EXPECTED_SIG_B64);
+      expect(spy.mock.calls.length).toBeGreaterThan(callsAfterFirst);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("formats RFC 3339 CST timestamps without fractional seconds", () => {
+    expect(formatRfc3339CstTimestamp(new Date("2026-12-17T02:05:09.876Z"), "wechat")).toBe(
+      "2026-12-17T10:05:09+08:00",
+    );
+    expect(() => formatRfc3339CstTimestamp(new Date("invalid"), "wechat")).toThrowError(
+      PaymentError,
+    );
+  });
+});
+
+describe("@paykeel/core/internal — HMAC-SHA256 & constant-time comparison", () => {
+  it("matches Go crypto/hmac SHA-256 vector and rejects altered digests", async () => {
+    const secret = "whsec_test_secret_key";
+    const payload = '1700000000.{"id":"evt_123","type":"payment.succeeded"}';
+    const expectedHex = "ca1cf7c5f4eaf8bbda881c546b55bff8e98074a5d05279cb85dea790522fb52d";
+
+    const mac = await hmacSha256Sign(secret, payload);
+    expect(bytesToHex(mac)).toBe(expectedHex);
+
+    expect(await hmacSha256Verify(secret, payload, hexToBytes(expectedHex))).toBe(true);
+    expect(
+      await hmacSha256Verify(
+        secret,
+        payload,
+        hexToBytes("001cf7c5f4eaf8bbda881c546b55bff8e98074a5d05279cb85dea790522fb52d"),
+      ),
+    ).toBe(false);
+
+    expect(timingSafeEqual(expectedHex, expectedHex)).toBe(true);
+    expect(timingSafeEqual(expectedHex, `${expectedHex.slice(0, -1)}0`)).toBe(false);
+    expect(timingSafeEqual("abc", "abcd")).toBe(false);
+  });
+});
+
+describe("@paykeel/core/internal — WeChat Pay APIv3 AEAD_AES_256_GCM decryption parity with Go", () => {
+  const apiV3Key = "0123456789abcdef0123456789abcdef";
+  const nonce = "61f9c719728a";
+  const associatedData = "transaction";
+  const ciphertextBase64 =
+    "+P27xOa19u0Ugw42q1rRGFRbGrnOwOUxC1wS9NFc87OyYnQA4MKx6Z1Ybe2RWhIwIY2wBcTikq1I+FRoALtUw/1x1uziThR8Cog9ViWdI6ItoQynbwYz2WQzZOX9tddrp1IvLN09eXXDj/MCNDjWiojS+UHNZxB0l/S6IB17waI=";
+
+  it("decrypts Go cipher.NewGCM ciphertext + 16-byte tag with AAD identically", async () => {
+    const plainBytes = await aes256GcmDecrypt({
+      key: apiV3Key,
+      nonce,
+      ciphertextBase64,
+      associatedData,
+      provider: "wechat",
+    });
+
+    expect(JSON.parse(bytesToUtf8(plainBytes))).toEqual({
+      mchid: "1900000109",
+      out_trade_no: "ord_001",
+      trade_state: "SUCCESS",
+      amount: { total: 9900, currency: "CNY" },
+    });
+  });
+
+  it("throws signature_invalid when AAD, nonce, or auth tag is tampered", async () => {
+    await expect(
+      aes256GcmDecrypt({
+        key: apiV3Key,
+        nonce,
+        ciphertextBase64,
+        associatedData: "wrong_aad",
+        provider: "wechat",
+      }),
+    ).rejects.toMatchObject({
+      code: "signature_invalid",
+      provider: "wechat",
+    });
+
+    await expect(
+      aes256GcmDecrypt({
+        key: "short_key",
+        nonce,
+        ciphertextBase64,
+      }),
+    ).rejects.toThrowError(PaymentError);
+  });
+});

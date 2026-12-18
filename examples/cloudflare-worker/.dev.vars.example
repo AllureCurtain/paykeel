@@ -1,0 +1,29 @@
+# Copy this file to `.dev.vars` for local `wrangler dev` testing.
+# Never commit `.dev.vars` or real credentials.
+
+PUBLIC_ORIGIN=https://your-worker.example.workers.dev
+API_AUTH_TOKEN=replace-with-a-long-random-secret-token
+
+# Stripe (Test Mode)
+STRIPE_SECRET_KEY=sk_test_...
+STRIPE_WEBHOOK_SECRET=whsec_...
+
+# Creem (Test Mode)
+CREEM_API_KEY=creem_test_...
+CREEM_WEBHOOK_SECRET=whsec_...
+
+# Alipay OpenAPI V3 (Sandbox)
+ALIPAY_APP_ID=9021000000000000
+ALIPAY_PRIVATE_KEY="-----BEGIN PRIVATE KEY-----\n...\n-----END PRIVATE KEY-----"
+ALIPAY_PUBLIC_KEY="-----BEGIN PUBLIC KEY-----\n...\n-----END PUBLIC KEY-----"
+ALIPAY_SELLER_ID=
+ALIPAY_SANDBOX=true
+
+# WeChat Pay APIv3 (Public Key mode recommended)
+WECHAT_APP_ID=wx0000000000000000
+WECHAT_MCH_ID=1900000000
+WECHAT_MCH_SERIAL_NO=0000000000000000000000000000000000000000
+WECHAT_PRIVATE_KEY="-----BEGIN PRIVATE KEY-----\n...\n-----END PRIVATE KEY-----"
+WECHAT_API_V3_KEY=0123456789abcdef0123456789abcdef
+WECHAT_PUBLIC_KEY="-----BEGIN PUBLIC KEY-----\n...\n-----END PUBLIC KEY-----"
+WECHAT_PUBLIC_KEY_ID=PUB_KEY_ID_0000000000000000000000000000000000

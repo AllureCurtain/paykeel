@@ -1,0 +1,5 @@
+{
+  "name": "paykeel-cloudflare-worker-example",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-08-22"
+}
