@@ -1,4 +1,5 @@
-import { type NormalizedWebhookEvent, PaymentError } from "@paykeel/core";
+import { extractRawWebhook, type NormalizedWebhookEvent, PaymentError } from "@paykeel/core";
+import { attachProviderMaxWebhookBodyBytes } from "@paykeel/core/internal";
 import { describe, expect, it, vi } from "vitest";
 import {
   createHonoWebhookHandler,
@@ -262,5 +263,261 @@ describe("@paykeel/adapters", () => {
       expect(r.status).toBe(expectedStatus);
       expect(await r.json()).toEqual({ received: false, code, message: expectedMsg });
     }
+  });
+
+  it("never routes ignored (unsupported) events through errorResponse and enforces maxBodyBytes with HTTP 413", async () => {
+    const errorResponseSpy = vi.fn(
+      (_err: unknown, status: number) => new Response(`err:${status}`, { status }),
+    );
+
+    // Ignored Alipay event MUST still return plain-text "success" even when custom errorResponse is configured
+    const alipayIgnored = createWebhookHandler({
+      provider: {
+        name: "alipay",
+        verifyAndParseWebhook: async () => {
+          throw new PaymentError({
+            code: "unsupported",
+            provider: "alipay",
+            message: "WAIT_BUYER_PAY ignored",
+          });
+        },
+      },
+      onEvent: vi.fn(),
+      errorResponse: errorResponseSpy,
+    });
+    const ignoredRes = await alipayIgnored(new Request(LOCAL_URL, { method: "POST", body: "" }));
+    expect(ignoredRes.status).toBe(200);
+    expect(await ignoredRes.text()).toBe("success");
+    expect(errorResponseSpy).not.toHaveBeenCalled();
+
+    // Custom ignoredResponse explicitly overrides ignored ACK when provided
+    const customIgnored = createWebhookHandler({
+      provider: {
+        name: "stripe",
+        verifyAndParseWebhook: async () => {
+          throw new PaymentError({
+            code: "unsupported",
+            provider: "stripe",
+            message: "ignored",
+          });
+        },
+      },
+      onEvent: vi.fn(),
+      ignoredResponse: (err) => new Response(`ack:${err.code}`, { status: 200 }),
+    });
+    const customIgnoredRes = await customIgnored(
+      new Request(LOCAL_URL, { method: "POST", body: "{}" }),
+    );
+    expect(customIgnoredRes.status).toBe(200);
+    expect(await customIgnoredRes.text()).toBe("ack:unsupported");
+
+    // Cross-realm branded PaymentError with code === "unsupported" is recognized as ignored (200)
+    const crossRealmIgnored = createWebhookHandler({
+      provider: {
+        name: "stripe",
+        verifyAndParseWebhook: async () => {
+          throw {
+            [Symbol.for("paykeel.PaymentError")]: true,
+            code: "unsupported",
+            message: "cross-realm ignored",
+          };
+        },
+      },
+      onEvent: vi.fn(),
+    });
+    const crossRealmRes = await crossRealmIgnored(
+      new Request(LOCAL_URL, { method: "POST", body: "{}" }),
+    );
+    expect(crossRealmRes.status).toBe(200);
+    expect(await crossRealmRes.json()).toEqual({ received: true });
+
+    // Oversized Content-Length rejects immediately with HTTP 413 without calling provider
+    const verifySpy = vi.fn(async () => makeEvent("stripe"));
+    const cappedStripe = createWebhookHandler({
+      provider: { name: "stripe", verifyAndParseWebhook: verifySpy },
+      onEvent: vi.fn(),
+      maxBodyBytes: 32,
+    });
+    const cl413 = await cappedStripe(
+      new Request(LOCAL_URL, {
+        method: "POST",
+        headers: { "content-length": "256" },
+        body: "x".repeat(256),
+      }),
+    );
+    expect(cl413.status).toBe(413);
+    expect(await cl413.json()).toEqual({
+      received: false,
+      code: "payload_too_large",
+      message: "Webhook payload too large.",
+    });
+    expect(verifySpy).not.toHaveBeenCalled();
+
+    // Oversized streaming body (without Content-Length) also rejects with HTTP 413
+    const bigStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new Uint8Array(64));
+        controller.close();
+      },
+    });
+    const stream413 = await cappedStripe(
+      new Request(LOCAL_URL, {
+        method: "POST",
+        body: bigStream,
+        duplex: "half",
+      } as RequestInit),
+    );
+    expect(stream413.status).toBe(413);
+    expect(verifySpy).not.toHaveBeenCalled();
+
+    // WeChat 413 uses { code: "FAIL", message: "Webhook payload too large." }
+    const cappedWechat = createWebhookHandler({
+      provider: { name: "wechat", verifyAndParseWebhook: vi.fn(async () => makeEvent("wechat")) },
+      onEvent: vi.fn(),
+      maxBodyBytes: 16,
+    });
+    const wx413 = await cappedWechat(
+      new Request(LOCAL_URL, {
+        method: "POST",
+        headers: { "content-length": "64" },
+        body: "x".repeat(64),
+      }),
+    );
+    expect(wx413.status).toBe(413);
+    expect(await wx413.json()).toEqual({ code: "FAIL", message: "Webhook payload too large." });
+
+    // Invalid maxBodyBytes rejected at creation time
+    expect(() =>
+      createWebhookHandler({
+        provider: { name: "stripe", verifyAndParseWebhook: verifySpy },
+        onEvent: vi.fn(),
+        maxBodyBytes: -10,
+      }),
+    ).toThrowError(expect.objectContaining({ code: "validation", provider: "stripe" }));
+  });
+
+  it("coordinates maxBodyBytes cleanly between adapter and provider without double-capping above 1 MiB", async () => {
+    const bigPayload = "a".repeat(1_100_000); // > 1 MiB default
+
+    // Provider using default 1 MiB extractRawWebhook() should still accept > 1 MiB when adapter raises or disables maxBodyBytes
+    const providerWithDefaultCap = {
+      name: "stripe",
+      verifyAndParseWebhook: async (input: Request | { headers: Headers; rawBody: Uint8Array }) => {
+        const extracted = await extractRawWebhook(input, "stripe");
+        expect(extracted.rawBytes.byteLength).toBe(bigPayload.length);
+        return makeEvent("stripe");
+      },
+    };
+
+    const raisedHandler = createWebhookHandler({
+      provider: providerWithDefaultCap,
+      onEvent: vi.fn(),
+      maxBodyBytes: 1_500_000,
+    });
+    const raisedRes = await raisedHandler(
+      new Request(LOCAL_URL, {
+        method: "POST",
+        headers: { "content-length": String(bigPayload.length) },
+        body: bigPayload,
+      }),
+    );
+    expect(raisedRes.status).toBe(200);
+
+    const unlimitedHandler = createWebhookHandler({
+      provider: providerWithDefaultCap,
+      onEvent: vi.fn(),
+      maxBodyBytes: 0,
+    });
+    const unlimitedRes = await unlimitedHandler(
+      new Request(LOCAL_URL, {
+        method: "POST",
+        headers: { "content-length": String(bigPayload.length) },
+        body: bigPayload,
+      }),
+    );
+    expect(unlimitedRes.status).toBe(200);
+
+    // Provider configured with its own > 1 MiB cap is honored when adapter omits maxBodyBytes
+    const raisedProvider = attachProviderMaxWebhookBodyBytes(
+      {
+        name: "stripe",
+        verifyAndParseWebhook: async (
+          input: Request | { headers: Headers; rawBody: Uint8Array },
+        ) => {
+          await extractRawWebhook(input, { provider: "stripe", maxBodyBytes: 1_500_000 });
+          return makeEvent("stripe");
+        },
+      },
+      1_500_000,
+    );
+    const defaultAdapterForRaisedProvider = createWebhookHandler({
+      provider: raisedProvider,
+      onEvent: vi.fn(),
+    });
+    const providerRaisedRes = await defaultAdapterForRaisedProvider(
+      new Request(LOCAL_URL, {
+        method: "POST",
+        headers: { "content-length": String(bigPayload.length) },
+        body: bigPayload,
+      }),
+    );
+    expect(providerRaisedRes.status).toBe(200);
+
+    // Provider configured with smaller cap (64 bytes) enforces 413 in Content-Length pre-check
+    const tinyProvider = attachProviderMaxWebhookBodyBytes(
+      {
+        name: "stripe",
+        verifyAndParseWebhook: vi.fn(async () => makeEvent("stripe")),
+      },
+      64,
+    );
+    const tinyHandler = createWebhookHandler({
+      provider: tinyProvider,
+      onEvent: vi.fn(),
+    });
+    const tinyRes = await tinyHandler(
+      new Request(LOCAL_URL, {
+        method: "POST",
+        headers: { "content-length": "128" },
+        body: "x".repeat(128),
+      }),
+    );
+    expect(tinyRes.status).toBe(413);
+    expect(tinyProvider.verifyAndParseWebhook).not.toHaveBeenCalled();
+
+    // Isolated onIgnored throw still ACKs 200 and mid-stream network_error returns 500
+    const brokenStreamHandler = createWebhookHandler({
+      provider: providerWithDefaultCap,
+      onEvent: vi.fn(),
+      maxBodyBytes: 1024,
+    });
+    const brokenStreamRes = await brokenStreamHandler(
+      new Request(LOCAL_URL, {
+        method: "POST",
+        body: new ReadableStream({
+          pull() {
+            throw new Error("stream dropped");
+          },
+        }),
+        duplex: "half",
+      } as RequestInit),
+    );
+    expect(brokenStreamRes.status).toBe(500);
+
+    const throwingIgnored = createWebhookHandler({
+      provider: {
+        name: "stripe",
+        verifyAndParseWebhook: async () => {
+          throw new PaymentError({ code: "unsupported", provider: "stripe", message: "skip" });
+        },
+      },
+      onEvent: vi.fn(),
+      onIgnored: () => {
+        throw new Error("metrics sink offline");
+      },
+    });
+    expect(
+      (await throwingIgnored(new Request(LOCAL_URL, { method: "POST", body: "{}" }))).status,
+    ).toBe(200);
   });
 });

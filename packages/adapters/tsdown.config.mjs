@@ -7,6 +7,6 @@ export default defineConfig({
   clean: true,
   platform: "neutral",
   deps: {
-    neverBundle: ["@paykeel/core"],
+    neverBundle: ["@paykeel/core", "@paykeel/core/internal"],
   },
 });

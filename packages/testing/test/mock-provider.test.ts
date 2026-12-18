@@ -288,4 +288,321 @@ describe("@paykeel/testing — MockProvider & signed webhook suite", () => {
     expect(trimmedRefund.refundId).toBe("ref_trim_1");
     expect((await noReplayLimit.getRefund({ refundId: "ref_trim_1" })).refundId).toBe("ref_trim_1");
   });
+
+  it("supports failOrder, createCloseOrderEvent, createRefundEvent, and enforces strict webhook & input validation", async () => {
+    const baseMs = 1_750_000_000_000;
+    const provider = new MockProvider({
+      name: "mock_ext",
+      webhookSecret: "whsec_ext",
+      now: () => baseMs,
+    });
+
+    // Invalid tolerance rejected
+    expect(() => new MockProvider({ webhookToleranceSeconds: -5 })).toThrowError(
+      expect.objectContaining({ code: "validation" }),
+    );
+
+    // failOrder lifecycle + conflict on already-failed order
+    await provider.createCheckout({
+      orderId: "ord_fail_1",
+      money: { amount: 1200, currency: "USD" },
+      subject: "Fail Me",
+      customerId: "cus_1",
+      metadata: { tier: "pro" },
+    });
+    const failedEvent = provider.failOrder("ord_fail_1");
+    expect(failedEvent.type).toBe("payment.failed");
+    expect(failedEvent.amount).toBe(1200);
+    expect(failedEvent.metadata).toEqual({ tier: "pro" });
+    expect((await provider.getOrder({ orderId: "ord_fail_1" })).status).toBe("failed");
+    expect(() => provider.failOrder("ord_fail_1")).toThrowError(
+      expect.objectContaining({ code: "conflict" }),
+    );
+    expect(() => provider.completeOrder("ord_fail_1")).toThrowError(
+      expect.objectContaining({ code: "conflict" }),
+    );
+
+    // createCloseOrderEvent lifecycle + already-closed idempotency + conflict on paid order
+    await provider.createCheckout({
+      orderId: "ord_close_1",
+      money: { amount: 800, currency: "USD" },
+      subject: "Close Me",
+    });
+    const closedEvent = provider.createCloseOrderEvent("ord_close_1");
+    expect(closedEvent.type).toBe("payment.closed");
+    expect((await provider.getOrder({ orderId: "ord_close_1" })).status).toBe("closed");
+    const closedReq = await provider.createSignedWebhookRequest(closedEvent);
+    const parsedClosed = await provider.verifyAndParseWebhook(closedReq);
+    expect(parsedClosed.type).toBe("payment.closed");
+
+    // createRefundEvent (succeeded + failed) + not_found
+    await provider.createCheckout({
+      orderId: "ord_ref_evt",
+      money: { amount: 1000, currency: "USD" },
+      subject: "Refundable",
+      customerId: "cus_2",
+      metadata: { plan: "team" },
+    });
+    provider.completeOrder("ord_ref_evt");
+    expect(() => provider.createCloseOrderEvent("ord_ref_evt")).toThrowError(
+      expect.objectContaining({ code: "conflict" }),
+    );
+    await provider.refund({
+      orderId: "ord_ref_evt",
+      refundId: "ref_evt_1",
+      money: { amount: 400, currency: "USD" },
+    });
+    const refOkEvt = provider.createRefundEvent("ref_evt_1");
+    expect(refOkEvt.type).toBe("refund.succeeded");
+    expect(refOkEvt.amount).toBe(400);
+    expect(refOkEvt.customerId).toBe("cus_2");
+    expect(refOkEvt.metadata).toEqual({ plan: "team" });
+    const refFailEvt = provider.createRefundEvent("ref_evt_1", "failed");
+    expect(refFailEvt.type).toBe("refund.failed");
+    expect(() => provider.createRefundEvent("ref_missing")).toThrowError(
+      expect.objectContaining({ code: "not_found" }),
+    );
+
+    // Webhook rejects empty eventId, invalid JSON, unsupported event type, missing header
+    await expect(
+      provider.verifyAndParseWebhook({ headers: {}, rawBody: "{}" }),
+    ).rejects.toMatchObject({ code: "signature_invalid" });
+
+    const emptyIdReq = await createMockWebhookRequest({
+      event: JSON.stringify({ eventId: "   ", type: "payment.succeeded" }),
+      secret: "whsec_ext",
+      timestampSeconds: Math.floor(baseMs / 1000),
+    });
+    await expect(provider.verifyAndParseWebhook(emptyIdReq)).rejects.toMatchObject({
+      code: "validation",
+    });
+
+    const badJsonReq = await createMockWebhookRequest({
+      event: "{not-json",
+      secret: "whsec_ext",
+      timestampSeconds: Math.floor(baseMs / 1000),
+    });
+    await expect(provider.verifyAndParseWebhook(badJsonReq)).rejects.toMatchObject({
+      code: "validation",
+    });
+
+    const unsupportedTypeReq = await createMockWebhookRequest({
+      event: JSON.stringify({ eventId: "evt_u", type: "custom.unknown" }),
+      secret: "whsec_ext",
+      timestampSeconds: Math.floor(baseMs / 1000),
+    });
+    await expect(provider.verifyAndParseWebhook(unsupportedTypeReq)).rejects.toMatchObject({
+      code: "unsupported",
+    });
+
+    // Validation & not_found edges on createCheckout / getOrder / getRefund / getSubscription / cancelSubscription / createPortalSession
+    await expect(
+      provider.createCheckout({
+        orderId: "",
+        money: { amount: 100, currency: "USD" },
+        subject: "A",
+      }),
+    ).rejects.toMatchObject({ code: "validation" });
+    await expect(
+      provider.createCheckout({ orderId: "o_no_subj", money: { amount: 100, currency: "USD" } }),
+    ).rejects.toMatchObject({ code: "validation" });
+    await expect(
+      provider.createCheckout({
+        orderId: "o_bad_exp",
+        money: { amount: 100, currency: "USD" },
+        subject: "A",
+        expiresAt: "not-a-date",
+      }),
+    ).rejects.toMatchObject({ code: "validation" });
+    await expect(provider.getOrder({})).rejects.toMatchObject({ code: "validation" });
+    await expect(provider.getOrder({ orderId: "missing" })).rejects.toMatchObject({
+      code: "not_found",
+    });
+    await expect(provider.getRefund({})).rejects.toMatchObject({ code: "validation" });
+    await expect(provider.getRefund({ refundId: "missing" })).rejects.toMatchObject({
+      code: "not_found",
+    });
+    await expect(provider.getSubscription({ subscriptionId: "missing" })).rejects.toMatchObject({
+      code: "not_found",
+    });
+    await expect(provider.getSubscription({ subscriptionId: "   " })).rejects.toMatchObject({
+      code: "validation",
+    });
+    await expect(provider.cancelSubscription({ subscriptionId: "missing" })).rejects.toMatchObject({
+      code: "not_found",
+    });
+    await expect(provider.cancelSubscription({ subscriptionId: "" })).rejects.toMatchObject({
+      code: "validation",
+    });
+    await expect(provider.createPortalSession({ customerId: " " })).rejects.toMatchObject({
+      code: "validation",
+    });
+
+    // Invalid paymentType / interval validation
+    await expect(
+      provider.createCheckout({
+        orderId: "ord_bad_pt",
+        money: { amount: 100, currency: "USD" },
+        subject: "Bad PT",
+        paymentType: "recurring" as unknown as "one_time",
+      }),
+    ).rejects.toMatchObject({ code: "validation" });
+    await expect(
+      provider.createCheckout({
+        orderId: "ord_bad_iv",
+        money: { amount: 100, currency: "USD" },
+        subject: "Bad IV",
+        paymentType: "subscription",
+        interval: "quarter" as unknown as "month",
+      }),
+    ).rejects.toMatchObject({ code: "validation" });
+  });
+
+  it("supports createSubscriptionEvent, interval-aware periods, closeOrder, jsapi/h5 modes, maxWebhookBodyBytes, and reset()", async () => {
+    const baseMs = Date.parse("2026-12-01T00:00:00.000Z");
+    const provider = new MockProvider({
+      name: "mock_full",
+      webhookSecret: "whsec_full",
+      maxWebhookBodyBytes: 512,
+      now: () => baseMs,
+    });
+
+    // Yearly subscription period & createSubscriptionEvent lifecycle
+    const subSession = await provider.createCheckout({
+      orderId: "ord_year_sub",
+      money: { amount: 9900, currency: "USD" },
+      subject: "Annual Pro",
+      paymentType: "subscription",
+      interval: "year",
+      customerId: "cus_annual",
+      metadata: { plan: "annual" },
+    });
+    const subOrder = await provider.getOrder({ orderId: subSession.orderId });
+    const sub = await provider.getSubscription({ subscriptionId: subOrder.subscriptionId! });
+    expect(sub.interval).toBe("year");
+    expect(sub.currentPeriodEnd).toBe(new Date(baseMs + 365 * 86400 * 1000).toISOString());
+
+    const activeEvt = provider.createSubscriptionEvent(sub.subscriptionId);
+    expect(activeEvt.type).toBe("subscription.active");
+    expect(activeEvt.cancelAtPeriodEnd).toBe(false);
+    expect(activeEvt.metadata).toEqual({ plan: "annual" });
+
+    await provider.cancelSubscription({
+      subscriptionId: sub.subscriptionId,
+      cancelAtPeriodEnd: true,
+    });
+    const updatedEvt = provider.createSubscriptionEvent(sub.subscriptionId);
+    expect(updatedEvt.type).toBe("subscription.updated");
+    expect(updatedEvt.cancelAtPeriodEnd).toBe(true);
+
+    const canceledEvt = provider.createSubscriptionEvent(
+      sub.subscriptionId,
+      "subscription.canceled",
+    );
+    expect(canceledEvt.type).toBe("subscription.canceled");
+    expect(canceledEvt.cancelAtPeriodEnd).toBe(false);
+    expect((await provider.getSubscription({ subscriptionId: sub.subscriptionId })).status).toBe(
+      "canceled",
+    );
+
+    const subWebhookReq = await provider.createSignedWebhookRequest(canceledEvt);
+    const verifiedSubEvt = await provider.verifyAndParseWebhook(subWebhookReq);
+    expect(verifiedSubEvt.type).toBe("subscription.canceled");
+    expect(verifiedSubEvt.subscriptionId).toBe(sub.subscriptionId);
+
+    expect(() => provider.createSubscriptionEvent("  ")).toThrowError(
+      expect.objectContaining({ code: "validation" }),
+    );
+    expect(() => provider.createSubscriptionEvent("sub_missing")).toThrowError(
+      expect.objectContaining({ code: "not_found" }),
+    );
+
+    // JSAPI / H5 / QRCode modes + closeOrder + duplicate order conflict + refund currency/status guards
+    const jsapi = await provider.createCheckout({
+      orderId: "ord_jsapi",
+      money: { amount: 100, currency: "CNY" },
+      subject: "Mini Program",
+      mode: "jsapi",
+    });
+    expect(jsapi.clientParams?.prepayId).toBe(jsapi.providerOrderId);
+
+    const h5 = await provider.createCheckout({
+      orderId: "ord_h5",
+      money: { amount: 200, currency: "CNY" },
+      subject: "Mobile Web",
+      mode: "h5",
+    });
+    expect(h5.checkoutUrl).toContain(h5.providerOrderId);
+
+    await expect(
+      provider.createCheckout({
+        orderId: "ord_h5",
+        money: { amount: 200, currency: "CNY" },
+        subject: "Duplicate",
+      }),
+    ).rejects.toMatchObject({ code: "conflict" });
+
+    const closed1 = await provider.closeOrder({ orderId: "ord_h5" });
+    expect(closed1.closed).toBe(true);
+    const closedAgain = await provider.closeOrder({ orderId: "ord_h5" });
+    expect(closedAgain.closed).toBe(true);
+
+    // Refund on pending/closed order rejects with conflict; currency mismatch rejects with validation
+    await expect(
+      provider.refund({
+        orderId: "ord_jsapi",
+        refundId: "ref_pending",
+        money: { amount: 100, currency: "CNY" },
+      }),
+    ).rejects.toMatchObject({ code: "conflict" });
+    provider.completeOrder("ord_jsapi");
+    await expect(provider.closeOrder({ orderId: "ord_jsapi" })).rejects.toMatchObject({
+      code: "conflict",
+    });
+    await expect(
+      provider.refund({
+        orderId: "ord_jsapi",
+        refundId: "ref_bad_cur",
+        money: { amount: 100, currency: "USD" },
+      }),
+    ).rejects.toMatchObject({ code: "validation" });
+
+    // Oversized webhook body rejected by MockProvider maxWebhookBodyBytes
+    await expect(
+      provider.verifyAndParseWebhook({ headers: {}, rawBody: "x".repeat(600) }),
+    ).rejects.toMatchObject({ code: "validation", statusCode: 413 });
+
+    // Custom PaymentErrorInit fault injection + reset()
+    provider.failNext("getOrder", {
+      code: "rate_limited",
+      statusCode: 429,
+      message: "Custom 429",
+    });
+    await expect(provider.getOrder({ orderId: "ord_jsapi" })).rejects.toMatchObject({
+      code: "rate_limited",
+      statusCode: 429,
+      isWriteUnknown: false,
+    });
+
+    provider.reset();
+    await expect(provider.getOrder({ orderId: "ord_jsapi" })).rejects.toMatchObject({
+      code: "not_found",
+    });
+
+    // Constructor rejects empty name / webhookSecret and runtime invalid metadata
+    expect(() => new MockProvider({ name: "   " })).toThrowError(
+      expect.objectContaining({ code: "validation" }),
+    );
+    expect(() => new MockProvider({ webhookSecret: "" })).toThrowError(
+      expect.objectContaining({ code: "validation" }),
+    );
+    await expect(
+      provider.createCheckout({
+        orderId: "ord_bad_meta",
+        money: { amount: 100, currency: "USD" },
+        subject: "Bad Meta",
+        metadata: "not-object" as unknown as Record<string, string>,
+      }),
+    ).rejects.toMatchObject({ code: "validation" });
+  });
 });

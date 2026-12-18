@@ -4,5 +4,5 @@ Offline `MockProvider` and signed WebCrypto webhook request helpers for determin
 
 ## Exports
 
-- `MockProvider` (supports configurable `capabilities`, `failNext(...)` fault injection including `isWriteUnknown: true`, `completeOrder(...)`, `getRefund(...)`, and `createSignedWebhookRequest(...)`)
+- `MockProvider` (supports configurable `capabilities`, `maxWebhookBodyBytes`, `failNext(...)` fault injection including `isWriteUnknown: true`, `completeOrder(...)`, `createSubscriptionEvent(...)`, `closeOrder(...)`, `refund(...)`, `getRefund(...)`, `getSubscription(...)`, `cancelSubscription(...)`, `createPortalSession(...)`, `createSignedWebhookRequest(...)`, and `reset()`)
 - `signMockWebhook`, `createMockWebhookRequest`, `MOCK_WEBHOOK_SIGNATURE_HEADER`, `DEFAULT_MOCK_WEBHOOK_SECRET`

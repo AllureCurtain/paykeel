@@ -27,7 +27,19 @@ import {
   type WebhookEventType,
   type WebhookInput,
 } from "@paykeel/core";
-import { concatBytes, hexToBytes, hmacSha256Verify, utf8ToBytes } from "@paykeel/core/internal";
+import {
+  attachProviderMaxWebhookBodyBytes,
+  concatBytes,
+  hexToBytes,
+  hmacSha256Verify,
+  normalizeMetadata,
+  trimString,
+  utf8ToBytes,
+  validateBillingInterval,
+  validateMaxBodyBytes,
+  validatePaymentType,
+  validateWebhookToleranceSeconds,
+} from "@paykeel/core/internal";
 import {
   createMockWebhookRequest,
   DEFAULT_MOCK_WEBHOOK_SECRET,
@@ -50,6 +62,8 @@ export interface MockProviderOptions {
   webhookSecret?: string;
   /** Maximum allowed clock skew in seconds for webhook replay protection. Defaults to 300s (5m). */
   webhookToleranceSeconds?: number;
+  /** Maximum allowed raw webhook payload size in bytes (`0` disables limit). Defaults to `1048576` (1 MiB). */
+  maxWebhookBodyBytes?: number;
   /** Custom clock returning Unix epoch milliseconds (useful for deterministic replay tests). */
   now?: () => number;
   capabilities?: Partial<ProviderCapabilities>;
@@ -109,6 +123,7 @@ export class MockProvider implements PaymentProvider {
 
   private readonly webhookSecret: string;
   private readonly webhookToleranceSeconds: number;
+  private readonly maxWebhookBodyBytes: number;
   private readonly now: () => number;
 
   private sequence = 0;
@@ -120,15 +135,47 @@ export class MockProvider implements PaymentProvider {
   private readonly queuedFailures = new Map<MockInterceptableMethod, PaymentErrorInit[]>();
 
   constructor(options: MockProviderOptions = {}) {
-    this.name = options.name ?? "mock";
-    this.webhookSecret = options.webhookSecret ?? DEFAULT_MOCK_WEBHOOK_SECRET;
-    this.webhookToleranceSeconds = options.webhookToleranceSeconds ?? 300;
+    if (options.name !== undefined) {
+      const trimmedName = trimString(options.name);
+      if (!trimmedName) {
+        throw new PaymentError({
+          code: "validation",
+          provider: "mock",
+          message: "MockProvider name must be a non-empty string when provided.",
+        });
+      }
+      this.name = trimmedName;
+    } else {
+      this.name = "mock";
+    }
+
+    if (options.webhookSecret !== undefined) {
+      const trimmedSecret = trimString(options.webhookSecret);
+      if (!trimmedSecret) {
+        throw new PaymentError({
+          code: "validation",
+          provider: this.name,
+          message: "MockProvider webhookSecret must be a non-empty string when provided.",
+        });
+      }
+      this.webhookSecret = trimmedSecret;
+    } else {
+      this.webhookSecret = DEFAULT_MOCK_WEBHOOK_SECRET;
+    }
+
+    this.webhookToleranceSeconds = validateWebhookToleranceSeconds(
+      options.webhookToleranceSeconds,
+      this.name,
+      300,
+    );
+    this.maxWebhookBodyBytes = validateMaxBodyBytes(options.maxWebhookBodyBytes, this.name);
     this.now = options.now ?? (() => Date.now());
     this.capabilities = freezeCapabilities({
       ...DEFAULT_MOCK_CAPABILITIES,
       ...options.capabilities,
       checkoutModes: options.capabilities?.checkoutModes ?? DEFAULT_MOCK_CAPABILITIES.checkoutModes,
     });
+    attachProviderMaxWebhookBodyBytes(this, this.maxWebhookBodyBytes);
   }
 
   /**
@@ -187,10 +234,10 @@ export class MockProvider implements PaymentProvider {
   }
 
   private findOrder(input: { orderId?: string; providerOrderId?: string }): PaymentOrder {
-    const orderId = input.orderId?.trim();
-    const providerOrderId = input.providerOrderId?.trim();
+    const orderId = trimString(input.orderId);
+    const providerOrderId = trimString(input.providerOrderId);
     const resolvedOrderId =
-      orderId || (providerOrderId ? this.orderIdByProviderId.get(providerOrderId) : undefined);
+      orderId ?? (providerOrderId ? this.orderIdByProviderId.get(providerOrderId) : undefined);
 
     if (!orderId && !providerOrderId) {
       throw new PaymentError({
@@ -205,7 +252,7 @@ export class MockProvider implements PaymentProvider {
       throw new PaymentError({
         code: "not_found",
         provider: this.name,
-        message: `Order "${orderId || providerOrderId}" was not found.`,
+        message: `Order "${orderId ?? providerOrderId}" was not found.`,
       });
     }
     return order;
@@ -214,7 +261,7 @@ export class MockProvider implements PaymentProvider {
   async createCheckout(input: CreateCheckoutInput): Promise<CheckoutSession> {
     this.checkIntercept("createCheckout");
 
-    const orderId = input.orderId?.trim();
+    const orderId = trimString(input.orderId);
     if (!orderId) {
       throw new PaymentError({
         code: "validation",
@@ -223,9 +270,9 @@ export class MockProvider implements PaymentProvider {
       });
     }
 
-    const productId = input.productId?.trim() || undefined;
+    const productId = trimString(input.productId);
     const hasProductId = Boolean(productId);
-    if (!hasProductId && !input.subject?.trim()) {
+    if (!hasProductId && !trimString(input.subject)) {
       throw new PaymentError({
         code: "validation",
         provider: this.name,
@@ -233,7 +280,8 @@ export class MockProvider implements PaymentProvider {
       });
     }
 
-    const paymentType = input.paymentType ?? "one_time";
+    const paymentType = validatePaymentType(input.paymentType, this.name);
+    const validatedInterval = validateBillingInterval(input.interval, this.name);
     if (paymentType === "subscription") {
       assertCapability(this.name, this.capabilities.subscription, "subscription");
     } else {
@@ -286,17 +334,21 @@ export class MockProvider implements PaymentProvider {
     }
 
     const providerOrderId = this.nextId("chk");
+    const customerId = trimString(input.customerId);
+    const validatedMetadata = normalizeMetadata(input.metadata, this.name) ?? {};
 
     let subscriptionId: string | undefined;
     if (paymentType === "subscription") {
       subscriptionId = this.nextId("sub");
-      const interval = input.interval ?? "month";
+      const interval = validatedInterval ?? "month";
+      const intervalDays =
+        interval === "day" ? 1 : interval === "week" ? 7 : interval === "year" ? 365 : 30;
       const periodStart = new Date(this.now());
-      const periodEnd = new Date(this.now() + 30 * 24 * 60 * 60 * 1000);
+      const periodEnd = new Date(this.now() + intervalDays * 24 * 60 * 60 * 1000);
       this.subscriptionsById.set(subscriptionId, {
         provider: this.name,
         subscriptionId,
-        customerId: input.customerId?.trim() || `cus_${this.name}_default`,
+        customerId: customerId ?? `cus_${this.name}_default`,
         productId,
         orderId,
         status: "active",
@@ -305,7 +357,7 @@ export class MockProvider implements PaymentProvider {
         currentPeriodEnd: periodEnd.toISOString(),
         interval,
         intervalCount: 1,
-        metadata: { ...(input.metadata ?? {}) },
+        metadata: { ...validatedMetadata },
         raw: { mock: true, subscriptionId },
       });
     }
@@ -317,9 +369,9 @@ export class MockProvider implements PaymentProvider {
       status: "pending",
       money,
       refundedAmount: 0,
-      customerId: input.customerId?.trim() || undefined,
+      customerId,
       subscriptionId,
-      metadata: { ...(input.metadata ?? {}) },
+      metadata: { ...validatedMetadata },
       raw: { mock: true, orderId, providerOrderId, paymentType },
     };
 
@@ -396,7 +448,7 @@ export class MockProvider implements PaymentProvider {
     this.checkIntercept("refund");
     assertCapability(this.name, this.capabilities.refund, "refund");
 
-    const refundId = input.refundId?.trim();
+    const refundId = trimString(input.refundId);
     if (!refundId) {
       throw new PaymentError({
         code: "validation",
@@ -409,6 +461,7 @@ export class MockProvider implements PaymentProvider {
       provider: this.name,
       fieldName: "refund.money.amount",
     });
+    normalizeMetadata(input.metadata, this.name);
 
     const existing = this.refundsById.get(refundId);
     if (existing) {
@@ -472,8 +525,8 @@ export class MockProvider implements PaymentProvider {
     this.checkIntercept("getRefund");
     assertCapability(this.name, this.capabilities.refund, "refund");
 
-    const refundId = input.refundId?.trim();
-    const providerRefundId = input.providerRefundId?.trim();
+    const refundId = trimString(input.refundId);
+    const providerRefundId = trimString(input.providerRefundId);
     if (!refundId && !providerRefundId) {
       throw new PaymentError({
         code: "validation",
@@ -483,14 +536,14 @@ export class MockProvider implements PaymentProvider {
     }
 
     const resolvedRefundId =
-      refundId || (providerRefundId ? this.refundIdByProviderId.get(providerRefundId) : undefined);
+      refundId ?? (providerRefundId ? this.refundIdByProviderId.get(providerRefundId) : undefined);
 
     const existing = resolvedRefundId ? this.refundsById.get(resolvedRefundId) : undefined;
     if (!existing) {
       throw new PaymentError({
         code: "not_found",
         provider: this.name,
-        message: `Refund "${refundId || providerRefundId}" was not found.`,
+        message: `Refund "${refundId ?? providerRefundId}" was not found.`,
       });
     }
     return { ...existing, money: { ...existing.money } };
@@ -500,13 +553,20 @@ export class MockProvider implements PaymentProvider {
     this.checkIntercept("getSubscription");
     assertCapability(this.name, this.capabilities.subscription, "subscription");
 
-    const subId = input.subscriptionId?.trim();
-    const sub = subId ? this.subscriptionsById.get(subId) : undefined;
+    const subId = trimString(input.subscriptionId);
+    if (!subId) {
+      throw new PaymentError({
+        code: "validation",
+        provider: this.name,
+        message: "subscriptionId is required for getSubscription.",
+      });
+    }
+    const sub = this.subscriptionsById.get(subId);
     if (!sub) {
       throw new PaymentError({
         code: "not_found",
         provider: this.name,
-        message: `Subscription "${input.subscriptionId}" was not found.`,
+        message: `Subscription "${subId}" was not found.`,
       });
     }
     return { ...sub, metadata: { ...sub.metadata } };
@@ -516,13 +576,20 @@ export class MockProvider implements PaymentProvider {
     this.checkIntercept("cancelSubscription");
     assertCapability(this.name, this.capabilities.subscription, "subscription");
 
-    const subId = input.subscriptionId?.trim();
-    const sub = subId ? this.subscriptionsById.get(subId) : undefined;
+    const subId = trimString(input.subscriptionId);
+    if (!subId) {
+      throw new PaymentError({
+        code: "validation",
+        provider: this.name,
+        message: "subscriptionId is required for cancelSubscription.",
+      });
+    }
+    const sub = this.subscriptionsById.get(subId);
     if (!sub) {
       throw new PaymentError({
         code: "not_found",
         provider: this.name,
-        message: `Subscription "${input.subscriptionId}" was not found.`,
+        message: `Subscription "${subId}" was not found.`,
       });
     }
 
@@ -542,7 +609,7 @@ export class MockProvider implements PaymentProvider {
     this.checkIntercept("createPortalSession");
     assertCapability(this.name, this.capabilities.customerPortal, "customerPortal");
 
-    const customerId = input.customerId?.trim();
+    const customerId = trimString(input.customerId);
     if (!customerId) {
       throw new PaymentError({
         code: "validation",
@@ -551,7 +618,7 @@ export class MockProvider implements PaymentProvider {
       });
     }
 
-    const trimmedReturn = input.returnUrl?.trim();
+    const trimmedReturn = trimString(input.returnUrl);
     const returnQuery = trimmedReturn ? `?return_url=${encodeURIComponent(trimmedReturn)}` : "";
 
     return {
@@ -563,7 +630,10 @@ export class MockProvider implements PaymentProvider {
 
   async verifyAndParseWebhook(input: WebhookInput): Promise<NormalizedWebhookEvent> {
     this.checkIntercept("verifyAndParseWebhook");
-    const { headers, rawBytes, rawText } = await extractRawWebhook(input, this.name);
+    const { headers, rawBytes, rawText } = await extractRawWebhook(input, {
+      provider: this.name,
+      maxBodyBytes: this.maxWebhookBodyBytes,
+    });
 
     const sigHeader = headers.get(MOCK_WEBHOOK_SIGNATURE_HEADER);
     if (!sigHeader) {
@@ -575,6 +645,18 @@ export class MockProvider implements PaymentProvider {
     }
 
     const { timestamp, v1 } = parseSignatureHeader(sigHeader, this.name);
+
+    if (this.webhookToleranceSeconds > 0) {
+      const nowSeconds = Math.floor(this.now() / 1000);
+      if (Math.abs(nowSeconds - timestamp) > this.webhookToleranceSeconds) {
+        throw new PaymentError({
+          code: "signature_invalid",
+          provider: this.name,
+          message: `Webhook timestamp ${timestamp} is outside the ${this.webhookToleranceSeconds}s replay tolerance window.`,
+        });
+      }
+    }
+
     let expectedMac: Uint8Array;
     try {
       expectedMac = hexToBytes(v1, this.name);
@@ -597,17 +679,6 @@ export class MockProvider implements PaymentProvider {
       });
     }
 
-    if (this.webhookToleranceSeconds > 0) {
-      const nowSeconds = Math.floor(this.now() / 1000);
-      if (Math.abs(nowSeconds - timestamp) > this.webhookToleranceSeconds) {
-        throw new PaymentError({
-          code: "signature_invalid",
-          provider: this.name,
-          message: `Webhook timestamp ${timestamp} is outside the ${this.webhookToleranceSeconds}s replay tolerance window.`,
-        });
-      }
-    }
-
     let parsed: unknown;
     try {
       parsed = JSON.parse(rawText);
@@ -624,6 +695,7 @@ export class MockProvider implements PaymentProvider {
       !parsed ||
       typeof parsed !== "object" ||
       typeof (parsed as NormalizedWebhookEvent).eventId !== "string" ||
+      !(parsed as NormalizedWebhookEvent).eventId.trim() ||
       typeof (parsed as NormalizedWebhookEvent).type !== "string"
     ) {
       throw new PaymentError({
@@ -681,6 +753,165 @@ export class MockProvider implements PaymentProvider {
       currency: order.money.currency,
       metadata: { ...order.metadata },
       raw: { mock: true, orderId: order.orderId },
+    };
+  }
+
+  /**
+   * Test helper: transitions a pending mock order to `"failed"` and returns
+   * a normalized `payment.failed` event ready for webhook dispatch.
+   */
+  failOrder(orderId: string): NormalizedWebhookEvent {
+    const order = this.findOrder({ orderId });
+    if (order.status !== "pending") {
+      throw new PaymentError({
+        code: "conflict",
+        provider: this.name,
+        message: `Cannot fail order "${orderId}" from status "${order.status}".`,
+      });
+    }
+    const occurredAt = this.isoNow();
+    order.status = "failed";
+
+    return {
+      eventId: this.nextId("evt"),
+      provider: this.name,
+      type: "payment.failed",
+      occurredAt,
+      orderId: order.orderId,
+      providerOrderId: order.providerOrderId,
+      subscriptionId: order.subscriptionId,
+      customerId: order.customerId,
+      amount: order.money.amount,
+      currency: order.money.currency,
+      metadata: { ...order.metadata },
+      raw: { mock: true, orderId: order.orderId, failed: true },
+    };
+  }
+
+  /**
+   * Test helper: transitions a pending (or already closed) mock order to `"closed"`
+   * and returns a normalized `payment.closed` event ready for webhook dispatch.
+   */
+  createCloseOrderEvent(orderId: string): NormalizedWebhookEvent {
+    const order = this.findOrder({ orderId });
+    if (order.status !== "pending" && order.status !== "closed") {
+      throw new PaymentError({
+        code: "conflict",
+        provider: this.name,
+        message: `Cannot emit closed event for order "${orderId}" in status "${order.status}".`,
+      });
+    }
+    const occurredAt = this.isoNow();
+    order.status = "closed";
+
+    return {
+      eventId: this.nextId("evt"),
+      provider: this.name,
+      type: "payment.closed",
+      occurredAt,
+      orderId: order.orderId,
+      providerOrderId: order.providerOrderId,
+      subscriptionId: order.subscriptionId,
+      customerId: order.customerId,
+      amount: order.money.amount,
+      currency: order.money.currency,
+      metadata: { ...order.metadata },
+      raw: { mock: true, orderId: order.orderId, closed: true },
+    };
+  }
+
+  /**
+   * Test helper: creates a normalized `refund.succeeded` or `refund.failed` event
+   * for an existing mock refund created via `refund()`.
+   */
+  createRefundEvent(
+    refundId: string,
+    status: "succeeded" | "failed" = "succeeded",
+  ): NormalizedWebhookEvent {
+    const trimmed = trimString(refundId);
+    if (!trimmed) {
+      throw new PaymentError({
+        code: "validation",
+        provider: this.name,
+        message: "refundId is required for createRefundEvent.",
+      });
+    }
+    const refund = this.refundsById.get(trimmed);
+    if (!refund) {
+      throw new PaymentError({
+        code: "not_found",
+        provider: this.name,
+        message: `Refund "${trimmed}" was not found.`,
+      });
+    }
+    const order = refund.orderId ? this.ordersByOrderId.get(refund.orderId) : undefined;
+    return {
+      eventId: this.nextId("evt"),
+      provider: this.name,
+      type: status === "failed" ? "refund.failed" : "refund.succeeded",
+      occurredAt: this.isoNow(),
+      orderId: refund.orderId,
+      providerOrderId: refund.providerOrderId,
+      refundId: refund.refundId,
+      providerRefundId: refund.providerRefundId,
+      customerId: order?.customerId,
+      amount: refund.money.amount,
+      currency: refund.money.currency,
+      metadata: order ? { ...order.metadata } : {},
+      raw: { mock: true, refundId: refund.refundId, status },
+    };
+  }
+
+  /**
+   * Test helper: creates a normalized `subscription.active`, `subscription.updated`, or
+   * `subscription.canceled` event for an existing mock subscription.
+   */
+  createSubscriptionEvent(
+    subscriptionId: string,
+    type?: "subscription.active" | "subscription.updated" | "subscription.canceled",
+  ): NormalizedWebhookEvent {
+    const trimmed = trimString(subscriptionId);
+    if (!trimmed) {
+      throw new PaymentError({
+        code: "validation",
+        provider: this.name,
+        message: "subscriptionId is required for createSubscriptionEvent.",
+      });
+    }
+    const sub = this.subscriptionsById.get(trimmed);
+    if (!sub) {
+      throw new PaymentError({
+        code: "not_found",
+        provider: this.name,
+        message: `Subscription "${trimmed}" was not found.`,
+      });
+    }
+
+    const resolvedType =
+      type ??
+      (sub.status === "canceled"
+        ? "subscription.canceled"
+        : sub.cancelAtPeriodEnd
+          ? "subscription.updated"
+          : "subscription.active");
+
+    if (resolvedType === "subscription.canceled") {
+      sub.status = "canceled";
+      sub.cancelAtPeriodEnd = false;
+    }
+
+    return {
+      eventId: this.nextId("evt"),
+      provider: this.name,
+      type: resolvedType,
+      occurredAt: this.isoNow(),
+      orderId: sub.orderId,
+      subscriptionId: sub.subscriptionId,
+      customerId: sub.customerId,
+      cancelAtPeriodEnd: sub.cancelAtPeriodEnd,
+      currentPeriodEnd: sub.currentPeriodEnd,
+      metadata: { ...sub.metadata },
+      raw: { mock: true, subscriptionId: sub.subscriptionId, type: resolvedType },
     };
   }
 

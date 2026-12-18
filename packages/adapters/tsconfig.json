@@ -3,7 +3,8 @@
   "compilerOptions": {
     "noEmit": true,
     "paths": {
-      "@paykeel/core": ["./../core/src/index.ts"]
+      "@paykeel/core": ["./../core/src/index.ts"],
+      "@paykeel/core/internal": ["./../core/src/internal/index.ts"]
     }
   },
   "include": ["src/**/*.ts", "test/**/*.ts"]
