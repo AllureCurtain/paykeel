@@ -30,6 +30,10 @@ jobs:
       - name: Run full Paykeel verification gate
         run: pnpm run check
 
+      - name: Enforce coverage thresholds
+        if: matrix.node == '22'
+        run: pnpm run test:coverage
+
       - name: Upload built dist artifacts for Node 20 runtime check
         if: matrix.node == '22'
         uses: actions/upload-artifact@v4

@@ -16,14 +16,25 @@ async function main() {
   assert.equal(typeof root.createPaymentClient, "function");
   assert.equal(typeof core.createPaymentClient, "function");
   assert.equal(root.createPaymentClient, core.createPaymentClient);
+  assert.equal(typeof root.isPaymentError, "function");
+  assert.equal(Array.isArray(root.PAYMENT_ERROR_CODES), true);
+  assert.equal(typeof root.edgeFetch, "function");
   assert.equal(typeof root.edgeFetchRaw, "function");
+  assert.equal(typeof root.extractRawWebhook, "function");
   assert.equal(typeof stripe.createStripeProvider, "function");
   assert.equal(typeof creem.createCreemProvider, "function");
   assert.equal(typeof alipay.createAlipayProvider, "function");
+  assert.equal(typeof alipay.fenToYuan, "function");
+  assert.equal(typeof alipay.yuanToFen, "function");
+  assert.equal(typeof alipay.formatAlipayCstTimestamp, "function");
   assert.equal(typeof wechat.createWechatPayProvider, "function");
   assert.equal(typeof adapters.createWebhookHandler, "function");
   assert.equal(typeof adapters.createHonoWebhookHandler, "function");
+  assert.equal(typeof adapters.createTanStackWebhookHandler, "function");
+  assert.equal(typeof adapters.createNextWebhookHandler, "function");
   assert.equal(typeof testing.MockProvider, "function");
+  assert.equal(typeof testing.signMockWebhook, "function");
+  assert.equal(typeof testing.createMockWebhookRequest, "function");
   assert.equal(typeof coreInternal.hmacSha256Sign, "function");
   assert.equal(typeof coreInternal.rsaVerifySha256, "function");
   assert.equal(typeof coreInternal.formatRfc3339CstTimestamp, "function");
@@ -69,6 +80,33 @@ async function main() {
   const fetchedRefund = await client.getRefund({ refundId: "ref_smoke_1" });
   assert.equal(fetchedRefund.money.amount, 500);
   assert.equal(fetchedRefund.status, "succeeded");
+
+  // Verify MockProvider.createSubscriptionEvent + adapter/provider maxBodyBytes coordination across dist bundles.
+  const subMock = new testing.MockProvider({ name: "stripe", maxWebhookBodyBytes: 256 });
+  await subMock.createCheckout({
+    orderId: "ord_sub_smoke",
+    money: { amount: 2900, currency: "USD" },
+    subject: "Pro Plan",
+    paymentType: "subscription",
+    interval: "month",
+  });
+  const paidSubEvt = subMock.completeOrder("ord_sub_smoke");
+  assert.ok(paidSubEvt.subscriptionId);
+  const subEvent = subMock.createSubscriptionEvent(
+    paidSubEvt.subscriptionId,
+    "subscription.active",
+  );
+  assert.equal(subEvent.type, "subscription.active");
+  const subHandler = adapters.createWebhookHandler({
+    provider: subMock,
+    onEvent: async () => {},
+  });
+  const oversizedReq = new Request("https://example.test/webhooks/stripe", {
+    method: "POST",
+    body: "x".repeat(300),
+  });
+  const oversizedRes = await subHandler(oversizedReq);
+  assert.equal(oversizedRes.status, 413);
 
   // Verify createPaymentClient rejects structurally incomplete objects at runtime.
   assert.throws(() => root.createPaymentClient({ name: "broken" }), root.isPaymentError);

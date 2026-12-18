@@ -274,31 +274,49 @@ function walkFiles(dir, out = []) {
 const violations = [];
 let scannedCount = 0;
 
-function scanFile(file) {
+function lineNumberAt(text, offset) {
+  let line = 1;
+  for (let i = 0; i < offset; i++) {
+    if (text.charCodeAt(i) === 10) line++;
+  }
+  return line;
+}
+
+function scanFile(file, options = {}) {
   scannedCount++;
   const rawContent = readFileSync(file, "utf8");
   const stripped = stripCommentsPreserveLines(rawContent);
   const rawLines = rawContent.split(/\r?\n/);
   const lines = stripped.split(/\r?\n/);
 
-  lines.forEach((line, index) => {
-    IMPORT_SPECIFIER_RE.lastIndex = 0;
-    for (
-      let match = IMPORT_SPECIFIER_RE.exec(line);
-      match !== null;
-      match = IMPORT_SPECIFIER_RE.exec(line)
-    ) {
-      const specifier = match[1];
-      if (isNodeBuiltinSpecifier(specifier)) {
-        violations.push({
-          file: relative(rootDir, file),
-          line: index + 1,
-          rule: `forbidden Node builtin import/require ("${specifier}")`,
-          snippet: rawLines[index].trim().slice(0, 120),
-        });
-      }
+  // Scan full comment-stripped text so multi-line `import {\n  ...\n} from "node:..."`
+  // declarations are always caught.
+  IMPORT_SPECIFIER_RE.lastIndex = 0;
+  for (
+    let match = IMPORT_SPECIFIER_RE.exec(stripped);
+    match !== null;
+    match = IMPORT_SPECIFIER_RE.exec(stripped)
+  ) {
+    const specifier = match[1];
+    const lineNum = lineNumberAt(stripped, match.index);
+    if (isNodeBuiltinSpecifier(specifier)) {
+      violations.push({
+        file: relative(rootDir, file),
+        line: lineNum,
+        rule: `forbidden Node builtin import/require ("${specifier}")`,
+        snippet: (rawLines[lineNum - 1] ?? "").trim().slice(0, 120),
+      });
+    } else if (options.forbidInternalImport && specifier === "@paykeel/core/internal") {
+      violations.push({
+        file: relative(rootDir, file),
+        line: lineNum,
+        rule: 'forbidden application import of internal subpath ("@paykeel/core/internal")',
+        snippet: (rawLines[lineNum - 1] ?? "").trim().slice(0, 120),
+      });
     }
+  }
 
+  lines.forEach((line, index) => {
     const codeOnly = maskStringLiterals(line);
     for (const rule of FORBIDDEN_GLOBALS) {
       if (rule.regex.test(codeOnly)) {
@@ -348,11 +366,12 @@ for (const pkgName of readdirSync(packagesDir)) {
   }
 }
 
-// Also verify the Cloudflare Worker example contains zero Node-only APIs or builtin imports.
+// Also verify the Cloudflare Worker example contains zero Node-only APIs, builtin imports,
+// or internal `@paykeel/core/internal` imports.
 try {
   if (statSync(exampleSrcDir).isDirectory()) {
     for (const file of walkFiles(exampleSrcDir)) {
-      scanFile(file);
+      scanFile(file, { forbidInternalImport: true });
     }
   }
 } catch {

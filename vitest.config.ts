@@ -26,17 +26,17 @@ export default defineConfig({
     },
   },
   test: {
-    include: ["packages/**/test/**/*.test.ts"],
+    include: ["packages/**/test/**/*.test.ts", "examples/**/test/**/*.test.ts"],
     exclude: ["**/node_modules/**", "**/dist/**"],
     coverage: {
       provider: "v8",
       include: ["packages/*/src/**/*.ts"],
       exclude: ["packages/paykeel/src/**/*.ts"],
       thresholds: {
-        lines: 80,
-        statements: 80,
-        functions: 90,
-        branches: 65,
+        lines: 90,
+        statements: 90,
+        functions: 95,
+        branches: 80,
       },
     },
   },
