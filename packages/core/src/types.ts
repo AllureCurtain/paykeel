@@ -194,7 +194,7 @@ export interface PortalSession {
 }
 
 export interface RawWebhookInput {
-  headers: Headers | Record<string, string | undefined>;
+  headers: Headers | Record<string, string | readonly string[] | undefined>;
   rawBody: string | Uint8Array | ArrayBuffer;
 }
 

@@ -1,8 +1,11 @@
 import { PaymentError } from "../errors.js";
+import type { BillingInterval, PaymentIntentType } from "../types.js";
 
 export type JsonRecord = Record<string, unknown>;
 
 const CST_OFFSET_MS = 8 * 60 * 60 * 1000;
+const PROVIDER_MAX_WEBHOOK_BODY_BYTES_SYMBOL = Symbol.for("paykeel.maxWebhookBodyBytes");
+const WEBHOOK_SIZE_CHECKED_SYMBOL = Symbol.for("paykeel.webhookSizeChecked");
 
 export function isRecord(value: unknown): value is JsonRecord {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -10,6 +13,12 @@ export function isRecord(value: unknown): value is JsonRecord {
 
 export function asString(value: unknown): string | undefined {
   return typeof value === "string" && value.length > 0 ? value : undefined;
+}
+
+export function trimString(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
 }
 
 export function asNumber(value: unknown): number | undefined {
@@ -35,6 +44,80 @@ export function toStringRecord(value: unknown): Record<string, string> {
     }
   }
   return out;
+}
+
+/**
+ * Strictly validates caller-supplied `metadata` at runtime so non-objects, arrays,
+ * or non-string values fail with `PaymentError { code: "validation" }` instead of
+ * silently spreading string indices or forwarding nested structures upstream.
+ */
+export function normalizeMetadata(
+  metadata: unknown,
+  provider?: string,
+): Record<string, string> | undefined {
+  if (metadata === undefined) {
+    return undefined;
+  }
+  if (!isRecord(metadata)) {
+    throw new PaymentError({
+      code: "validation",
+      provider,
+      message: "metadata must be a plain object mapping string keys to string values.",
+    });
+  }
+  const out: Record<string, string> = {};
+  for (const [key, value] of Object.entries(metadata)) {
+    if (typeof value !== "string") {
+      throw new PaymentError({
+        code: "validation",
+        provider,
+        message: `Invalid metadata value for key "${key}": expected a string.`,
+      });
+    }
+    out[key] = value;
+  }
+  return out;
+}
+
+/**
+ * Validates and normalizes an optional provider API `baseUrl` override, rejecting empty
+ * or non-http(s) URLs up front instead of failing later with an opaque fetch error.
+ */
+export function normalizeBaseUrl(
+  baseUrl: string | undefined,
+  defaultUrl: string,
+  provider?: string,
+): string {
+  if (baseUrl === undefined) {
+    return defaultUrl.replace(/\/+$/, "");
+  }
+  const trimmed = trimString(baseUrl);
+  if (!trimmed) {
+    throw new PaymentError({
+      code: "validation",
+      provider,
+      message: "baseUrl must be a non-empty http(s) URL.",
+    });
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch (cause) {
+    throw new PaymentError({
+      code: "validation",
+      provider,
+      message: `Invalid baseUrl "${baseUrl}": expected a valid http(s) URL.`,
+      cause,
+    });
+  }
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+    throw new PaymentError({
+      code: "validation",
+      provider,
+      message: `Invalid baseUrl protocol "${parsed.protocol}": expected http: or https:.`,
+    });
+  }
+  return trimmed.replace(/\/+$/, "");
 }
 
 export function unixSecondsToIso(value: unknown): string | undefined {
@@ -98,4 +181,172 @@ export function formatRfc3339CstTimestamp(
     `${cst.getUTCFullYear()}-${pad(cst.getUTCMonth() + 1)}-${pad(cst.getUTCDate())}` +
     `T${pad(cst.getUTCHours())}:${pad(cst.getUTCMinutes())}:${pad(cst.getUTCSeconds())}+08:00`
   );
+}
+
+/**
+ * Validates optional request timeout configuration (`> 0` finite number).
+ */
+export function validateTimeoutMs(
+  timeoutMs: number | undefined,
+  provider: string,
+  defaultMs = 15_000,
+): number {
+  if (timeoutMs === undefined) {
+    return defaultMs;
+  }
+  if (typeof timeoutMs !== "number" || !Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    throw new PaymentError({
+      code: "validation",
+      provider,
+      message: "timeoutMs must be a positive finite number.",
+    });
+  }
+  return timeoutMs;
+}
+
+/**
+ * Validates optional webhook replay tolerance window (`>= 0` finite number; `0` explicitly disables).
+ */
+export function validateWebhookToleranceSeconds(
+  toleranceSeconds: number | undefined,
+  provider: string,
+  defaultSeconds = 300,
+): number {
+  if (toleranceSeconds === undefined) {
+    return defaultSeconds;
+  }
+  if (
+    typeof toleranceSeconds !== "number" ||
+    !Number.isFinite(toleranceSeconds) ||
+    toleranceSeconds < 0
+  ) {
+    throw new PaymentError({
+      code: "validation",
+      provider,
+      message:
+        "webhookToleranceSeconds must be a non-negative finite number (use 0 to disable replay window checks).",
+    });
+  }
+  return toleranceSeconds;
+}
+
+/**
+ * Validates optional maximum webhook payload size in bytes (`>= 0` safe integer; `0` disables).
+ */
+export function validateMaxBodyBytes(
+  maxBodyBytes: number | undefined,
+  provider?: string,
+  defaultBytes = 1_048_576,
+): number {
+  if (maxBodyBytes === undefined) {
+    return defaultBytes;
+  }
+  if (typeof maxBodyBytes !== "number" || !Number.isSafeInteger(maxBodyBytes) || maxBodyBytes < 0) {
+    throw new PaymentError({
+      code: "validation",
+      provider,
+      message: "maxBodyBytes must be a non-negative safe integer (use 0 to disable limit).",
+    });
+  }
+  return maxBodyBytes;
+}
+
+/**
+ * Validates `CreateCheckoutInput.paymentType` at runtime (`"one_time"` | `"subscription"`).
+ */
+export function validatePaymentType(paymentType: unknown, provider: string): PaymentIntentType {
+  if (paymentType === undefined) {
+    return "one_time";
+  }
+  if (paymentType === "one_time" || paymentType === "subscription") {
+    return paymentType;
+  }
+  throw new PaymentError({
+    code: "validation",
+    provider,
+    message: `Invalid paymentType "${String(paymentType)}". Expected "one_time" or "subscription".`,
+  });
+}
+
+/**
+ * Validates optional `CreateCheckoutInput.interval` at runtime.
+ */
+export function validateBillingInterval(
+  interval: unknown,
+  provider: string,
+): BillingInterval | undefined {
+  if (interval === undefined) {
+    return undefined;
+  }
+  if (interval === "day" || interval === "week" || interval === "month" || interval === "year") {
+    return interval;
+  }
+  throw new PaymentError({
+    code: "validation",
+    provider,
+    message: `Invalid billing interval "${String(interval)}". Expected "day", "week", "month", or "year".`,
+  });
+}
+
+/**
+ * Validates optional `"test" | "live"` provider environment mode at runtime.
+ */
+export function validateRuntimeMode(mode: unknown, provider: string): "test" | "live" | undefined {
+  if (mode === undefined) {
+    return undefined;
+  }
+  if (mode === "test" || mode === "live") {
+    return mode;
+  }
+  throw new PaymentError({
+    code: "validation",
+    provider,
+    message: `Invalid mode "${String(mode)}". Expected "test" or "live".`,
+  });
+}
+
+/**
+ * Attaches a non-enumerable `maxWebhookBodyBytes` hint onto a `PaymentProvider` instance so
+ * `@paykeel/adapters` honors custom provider payload limits during `Content-Length` pre-checks.
+ */
+export function attachProviderMaxWebhookBodyBytes<T extends object>(
+  provider: T,
+  maxBodyBytes: number,
+): T {
+  Object.defineProperty(provider, PROVIDER_MAX_WEBHOOK_BODY_BYTES_SYMBOL, {
+    value: maxBodyBytes,
+    enumerable: false,
+    configurable: false,
+    writable: false,
+  });
+  return provider;
+}
+
+export function getProviderMaxWebhookBodyBytes(provider: unknown): number | undefined {
+  if (typeof provider !== "object" || provider === null) {
+    return undefined;
+  }
+  const value = (provider as Record<PropertyKey, unknown>)[PROVIDER_MAX_WEBHOOK_BODY_BYTES_SYMBOL];
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+
+/**
+ * Marks a `RawWebhookInput` object as already size-checked by an adapter's explicit `maxBodyBytes`
+ * configuration so downstream providers do not re-apply a lower default size limit.
+ */
+export function markWebhookSizeChecked<T extends object>(input: T): T {
+  Object.defineProperty(input, WEBHOOK_SIZE_CHECKED_SYMBOL, {
+    value: true,
+    enumerable: false,
+    configurable: false,
+    writable: false,
+  });
+  return input;
+}
+
+export function isWebhookSizeChecked(input: unknown): boolean {
+  if (typeof input !== "object" || input === null) {
+    return false;
+  }
+  return (input as Record<PropertyKey, unknown>)[WEBHOOK_SIZE_CHECKED_SYMBOL] === true;
 }

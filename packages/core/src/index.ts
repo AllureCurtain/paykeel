@@ -60,4 +60,9 @@ export type {
   WebhookInput,
 } from "./types.js";
 
-export { type ExtractedRawWebhook, extractRawWebhook } from "./webhook.js";
+export {
+  DEFAULT_MAX_WEBHOOK_BODY_BYTES,
+  type ExtractedRawWebhook,
+  type ExtractRawWebhookOptions,
+  extractRawWebhook,
+} from "./webhook.js";

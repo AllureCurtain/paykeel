@@ -2,9 +2,12 @@ import { describe, expect, it, vi } from "vitest";
 import { PaymentError } from "../src/index.js";
 import {
   aes256GcmDecrypt,
+  base64ToBytes,
+  bytesToBase64,
   bytesToHex,
   bytesToUtf8,
   clearWebCryptoKeyCache,
+  extractSpkiFromX509Certificate,
   formatRfc3339CstTimestamp,
   hexToBytes,
   hmacSha256Sign,
@@ -12,6 +15,7 @@ import {
   rsaSignSha256,
   rsaVerifySha256,
   timingSafeEqual,
+  utf8ToBytes,
 } from "../src/internal/index.js";
 
 // Golden vectors generated directly via OpenSSL 4.1.1 & Go stdlib crypto/cipher.NewGCM
@@ -260,5 +264,101 @@ describe("@paykeel/core/internal — WeChat Pay APIv3 AEAD_AES_256_GCM decryptio
         ciphertextBase64,
       }),
     ).rejects.toThrowError(PaymentError);
+
+    // Ciphertext shorter than 16-byte GCM auth tag rejects as signature_invalid
+    await expect(
+      aes256GcmDecrypt({
+        key: apiV3Key,
+        nonce,
+        ciphertextBase64: bytesToBase64(new Uint8Array(8)),
+        provider: "wechat",
+      }),
+    ).rejects.toMatchObject({ code: "signature_invalid", provider: "wechat" });
+
+    // Supports Uint8Array key/nonce and optional omitted associatedData
+    const encoder = new TextEncoder();
+    const keyBytes = encoder.encode(apiV3Key);
+    const ivBytes = encoder.encode(nonce);
+    const cryptoKey = await globalThis.crypto.subtle.importKey(
+      "raw",
+      keyBytes,
+      { name: "AES-GCM" },
+      false,
+      ["encrypt"],
+    );
+    const encBuf = await globalThis.crypto.subtle.encrypt(
+      { name: "AES-GCM", iv: ivBytes },
+      cryptoKey,
+      encoder.encode('{"plain":true}'),
+    );
+    const decryptedNoAad = await aes256GcmDecrypt({
+      key: keyBytes,
+      nonce: ivBytes,
+      ciphertextBase64: bytesToBase64(new Uint8Array(encBuf)),
+      provider: "wechat",
+    });
+    expect(JSON.parse(bytesToUtf8(decryptedNoAad))).toEqual({ plain: true });
+  });
+
+  it("handles encoding edge cases, malformed PEM/DER inputs, and invalid RSA signature base64", async () => {
+    // URL-safe base64 without padding
+    const sample = new Uint8Array([0xfb, 0xff, 0xfe, 0x01]);
+    const urlSafe = bytesToBase64(sample)
+      .replace(/\+/g, "-")
+      .replace(/\//g, "_")
+      .replace(/=+$/, "");
+    expect(base64ToBytes(urlSafe)).toEqual(sample);
+    expect(() => base64ToBytes("!!!invalid!!!", "alipay")).toThrowError(
+      expect.objectContaining({ code: "validation", provider: "alipay" }),
+    );
+    expect(() => base64ToBytes("abcde", "alipay")).toThrowError(
+      expect.objectContaining({ code: "validation", provider: "alipay" }),
+    );
+
+    // Invalid hex inputs map to signature_invalid (used for HMAC digest verification)
+    expect(() => hexToBytes("abc", "stripe")).toThrowError(
+      expect.objectContaining({ code: "signature_invalid", provider: "stripe" }),
+    );
+    expect(() => hexToBytes("zzzz", "stripe")).toThrowError(
+      expect.objectContaining({ code: "signature_invalid", provider: "stripe" }),
+    );
+
+    // Invalid RSA signature base64 returns false rather than throwing
+    expect(
+      await rsaVerifySha256(RSA_SPKI_PEM, CANONICAL_WECHAT_SIGN_MSG, "!!!not-base64!!!", "alipay"),
+    ).toBe(false);
+
+    // Malformed private/public PEM rejects with validation
+    await expect(rsaSignSha256("not-a-valid-key", "msg", "alipay")).rejects.toMatchObject({
+      code: "validation",
+      provider: "alipay",
+    });
+    await expect(
+      rsaVerifySha256("not-a-valid-key", "msg", OPENSSL_EXPECTED_SIG_B64, "alipay"),
+    ).rejects.toMatchObject({ code: "validation", provider: "alipay" });
+
+    // Malformed DER/X.509 cases: wrong outer tag, indefinite length, >4-byte length
+    expect(() =>
+      extractSpkiFromX509Certificate(new Uint8Array([0x02, 0x01, 0x00]), "wechat"),
+    ).toThrowError(expect.objectContaining({ code: "validation", provider: "wechat" }));
+    expect(() =>
+      extractSpkiFromX509Certificate(new Uint8Array([0x30, 0x80, 0x00]), "wechat"),
+    ).toThrowError(expect.objectContaining({ code: "validation", provider: "wechat" }));
+    expect(() =>
+      extractSpkiFromX509Certificate(
+        new Uint8Array([0x30, 0x85, 0x01, 0x02, 0x03, 0x04, 0x05]),
+        "wechat",
+      ),
+    ).toThrowError(expect.objectContaining({ code: "validation", provider: "wechat" }));
+
+    // HMAC with Uint8Array secret/data and LRU eviction beyond 128 cached keys
+    const mac = await hmacSha256Sign(utf8ToBytes("sec_bytes"), utf8ToBytes("payload"));
+    expect(await hmacSha256Verify(utf8ToBytes("sec_bytes"), utf8ToBytes("payload"), mac)).toBe(
+      true,
+    );
+    clearWebCryptoKeyCache();
+    for (let i = 0; i < 132; i++) {
+      await hmacSha256Sign(`evict_secret_${i}`, "p");
+    }
   });
 });

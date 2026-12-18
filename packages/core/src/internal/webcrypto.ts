@@ -459,12 +459,23 @@ function normalizeToSpkiDer(pemOrBase64: string, provider?: string): Uint8Array 
   });
 }
 
+async function hashCryptoCacheKey(
+  subtle: SubtleCrypto,
+  namespace: string,
+  material: string | Uint8Array,
+): Promise<string> {
+  // Store only an irreversible SHA-256 digest as the LRU map key so plaintext private keys,
+  // webhook secrets, and AES APIv3 keys never remain pinned in module-level memory.
+  const digest = await subtle.digest("SHA-256", toArrayBuffer(utf8ToBytes(material)));
+  return `${namespace}:${bytesToHex(new Uint8Array(digest))}`;
+}
+
 async function importRsaPrivateKey(
   subtle: SubtleCrypto,
   privateKeyPemOrBase64: string,
   provider?: string,
 ): Promise<CryptoKey> {
-  const cacheKey = `rsa-sign:${privateKeyPemOrBase64}`;
+  const cacheKey = await hashCryptoCacheKey(subtle, "rsa-sign", privateKeyPemOrBase64);
   const cached = getCachedCryptoKey(cacheKey);
   if (cached) return cached;
 
@@ -494,7 +505,7 @@ async function importRsaPublicKey(
   publicKeyPemOrBase64: string,
   provider?: string,
 ): Promise<CryptoKey> {
-  const cacheKey = `rsa-verify:${publicKeyPemOrBase64}`;
+  const cacheKey = await hashCryptoCacheKey(subtle, "rsa-verify", publicKeyPemOrBase64);
   const cached = getCachedCryptoKey(cacheKey);
   if (cached) return cached;
 
@@ -524,7 +535,7 @@ async function importHmacKey(
   secretBytes: Uint8Array,
   usage: "sign" | "verify",
 ): Promise<CryptoKey> {
-  const cacheKey = `hmac-${usage}:${bytesToBase64(secretBytes)}`;
+  const cacheKey = await hashCryptoCacheKey(subtle, `hmac-${usage}`, secretBytes);
   const cached = getCachedCryptoKey(cacheKey);
   if (cached) return cached;
 
@@ -543,7 +554,7 @@ async function importAesGcmDecryptKey(
   subtle: SubtleCrypto,
   keyBytes: Uint8Array,
 ): Promise<CryptoKey> {
-  const cacheKey = `aes-gcm-decrypt:${bytesToBase64(keyBytes)}`;
+  const cacheKey = await hashCryptoCacheKey(subtle, "aes-gcm-decrypt", keyBytes);
   const cached = getCachedCryptoKey(cacheKey);
   if (cached) return cached;
 

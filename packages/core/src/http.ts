@@ -69,6 +69,17 @@ function createNetworkPaymentError(options: {
   });
 }
 
+function assertValidTimeoutMs(timeoutMs: number, provider: string): number {
+  if (typeof timeoutMs !== "number" || !Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    throw new PaymentError({
+      code: "validation",
+      provider,
+      message: "timeoutMs must be a positive finite number.",
+    });
+  }
+  return timeoutMs;
+}
+
 /**
  * Pure Web Standard `fetch` wrapper with explicit timeout control and strict non-retry
  * semantics for payment mutations.
@@ -83,10 +94,12 @@ export async function edgeFetch(options: EdgeFetchOptions): Promise<Response> {
     headers,
     body,
     operation = "write",
-    timeoutMs = 15_000,
+    timeoutMs: rawTimeoutMs = 15_000,
     provider,
     fetch: fetchImpl = globalThis.fetch,
   } = options;
+
+  const timeoutMs = assertValidTimeoutMs(rawTimeoutMs, provider);
 
   if (typeof fetchImpl !== "function") {
     throw new PaymentError({
@@ -144,10 +157,12 @@ export async function edgeFetchRaw(options: EdgeFetchOptions): Promise<EdgeRawRe
     headers,
     body,
     operation = "write",
-    timeoutMs = 15_000,
+    timeoutMs: rawTimeoutMs = 15_000,
     provider,
     fetch: fetchImpl = globalThis.fetch,
   } = options;
+
+  const timeoutMs = assertValidTimeoutMs(rawTimeoutMs, provider);
 
   if (typeof fetchImpl !== "function") {
     throw new PaymentError({

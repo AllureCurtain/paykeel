@@ -13,6 +13,12 @@ export const PAYMENT_ERROR_CODES = [
 
 export type PaymentErrorCode = (typeof PAYMENT_ERROR_CODES)[number];
 
+/**
+ * Cross-realm / dual-package brand symbol so `isPaymentError()` remains reliable even if a
+ * bundler or monorepo loads multiple copies of `@paykeel/core`.
+ */
+const PAYMENT_ERROR_BRAND = Symbol.for("paykeel.PaymentError");
+
 export interface PaymentErrorInit {
   code: PaymentErrorCode;
   message: string;
@@ -46,10 +52,27 @@ export class PaymentError extends Error {
     this.providerCode = init.providerCode;
     this.isWriteUnknown = Boolean(init.isWriteUnknown);
     this.raw = init.raw;
+    Object.defineProperty(this, PAYMENT_ERROR_BRAND, {
+      value: true,
+      enumerable: false,
+      configurable: false,
+      writable: false,
+    });
     Object.setPrototypeOf(this, new.target.prototype);
   }
 }
 
 export function isPaymentError(value: unknown): value is PaymentError {
-  return value instanceof PaymentError;
+  if (value instanceof PaymentError) {
+    return true;
+  }
+  if (typeof value !== "object" || value === null) {
+    return false;
+  }
+  const candidate = value as Record<PropertyKey, unknown>;
+  return (
+    candidate[PAYMENT_ERROR_BRAND] === true &&
+    typeof candidate.code === "string" &&
+    typeof candidate.message === "string"
+  );
 }
