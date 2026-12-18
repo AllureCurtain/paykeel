@@ -13,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        node: ["20", "22"]
+        node: ["22", "24"]
     steps:
       - uses: actions/checkout@v4
 
@@ -29,3 +29,37 @@ jobs:
 
       - name: Run full Paykeel verification gate
         run: pnpm run check
+
+      - name: Upload built dist artifacts for Node 20 runtime check
+        if: matrix.node == '22'
+        uses: actions/upload-artifact@v4
+        with:
+          name: paykeel-dist
+          path: packages/*/dist
+          retention-days: 1
+
+  runtime-compat-node20:
+    name: Runtime Compat (Node 20 dist ESM)
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: pnpm
+
+      - name: Link workspace packages
+        run: pnpm install --frozen-lockfile
+
+      - name: Download built dist artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: paykeel-dist
+          path: packages
+
+      - name: Run dist ESM smoke test on Node 20
+        run: pnpm run test:dist
