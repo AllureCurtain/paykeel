@@ -13,5 +13,5 @@
       "paykeel/testing": ["./../../packages/paykeel/src/testing.ts"]
     }
   },
-  "include": ["src/**/*.ts"]
+  "include": ["src/**/*.ts", "test/**/*.ts"]
 }

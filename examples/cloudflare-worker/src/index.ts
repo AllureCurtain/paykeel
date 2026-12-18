@@ -77,8 +77,14 @@ type ChannelName = "stripe" | "creem" | "alipay" | "wechat";
 
 const CHANNELS = new Set<ChannelName>(["stripe", "creem", "alipay", "wechat"]);
 
-function isChannelName(value: string | undefined): value is ChannelName {
-  return value !== undefined && CHANNELS.has(value as ChannelName);
+function isChannelName(value: unknown): value is ChannelName {
+  return typeof value === "string" && CHANNELS.has(value as ChannelName);
+}
+
+function trimString(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
 }
 
 function requireEnv(value: string | undefined, name: string, provider: string): string {
@@ -261,6 +267,56 @@ app.get("/", (c) =>
 
 app.get("/health", (c) => c.json({ ok: true }));
 
+function webhookInternalErrorResponse(channel: ChannelName): Response {
+  if (channel === "alipay") {
+    return new Response("failure", {
+      status: 500,
+      headers: { "Content-Type": "text/plain; charset=utf-8" },
+    });
+  }
+  if (channel === "wechat") {
+    return new Response(JSON.stringify({ code: "FAIL", message: "Webhook processing failed." }), {
+      status: 500,
+      headers: { "Content-Type": "application/json" },
+    });
+  }
+  return new Response(
+    JSON.stringify({
+      received: false,
+      code: "internal_error",
+      message: "Webhook processing failed.",
+    }),
+    {
+      status: 500,
+      headers: { "Content-Type": "application/json" },
+    },
+  );
+}
+
+async function readJsonObject<T extends Record<string, unknown>>(
+  req: { text(): Promise<string> },
+  allowEmpty = false,
+): Promise<T> {
+  const raw = await req.text();
+  if (!raw.trim()) {
+    if (allowEmpty) {
+      return {} as T;
+    }
+    throw new PaymentError({
+      code: "validation",
+      message: "Request body must be a JSON object.",
+    });
+  }
+  const parsed: unknown = JSON.parse(raw);
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    throw new PaymentError({
+      code: "validation",
+      message: "Request body must be a JSON object.",
+    });
+  }
+  return parsed as T;
+}
+
 // 1. Unified Webhook routes: POST /api/webhooks/pay/:channel
 //    IMPORTANT: Do NOT call `c.req.json()` before `createHonoWebhookHandler`, and do NOT place
 //    Bearer auth middleware on webhook routes (they are verified cryptographically instead).
@@ -269,8 +325,22 @@ app.post("/api/webhooks/pay/:channel", async (c) => {
   if (!isChannelName(channel)) {
     return c.json({ received: false, code: "not_found" }, 404);
   }
+  let provider: PaymentProvider;
+  try {
+    provider = resolveProvider(channel, c.env);
+  } catch (err) {
+    // Log configuration gaps privately; never leak missing env var names on public webhook endpoints.
+    console.error(
+      JSON.stringify({
+        level: "error",
+        provider: channel,
+        message: err instanceof Error ? err.message : String(err),
+      }),
+    );
+    return webhookInternalErrorResponse(channel);
+  }
   const handler = createHonoWebhookHandler({
-    provider: resolveProvider(channel, c.env),
+    provider,
     onEvent: (event) => applyVerifiedPaymentEvent(event, c.env),
     onIgnored: (err) => {
       console.info(
@@ -330,7 +400,7 @@ app.use("/api/portal", requireBearerAuth);
 
 // 3. Create checkout session: POST /api/checkout
 app.post("/api/checkout", async (c) => {
-  const body = (await c.req.json()) as {
+  const body = await readJsonObject<{
     channel?: string;
     orderId?: string;
     amount?: number;
@@ -346,12 +416,13 @@ app.post("/api/checkout", async (c) => {
     payerOpenId?: string;
     clientIp?: string;
     metadata?: Record<string, string>;
-  };
+  }>(c.req);
 
   if (!isChannelName(body.channel)) {
     return c.json({ code: "validation", message: "Unsupported payment channel." }, 400);
   }
-  if (!body.orderId?.trim()) {
+  const orderId = trimString(body.orderId);
+  if (!orderId) {
     return c.json({ code: "validation", message: "orderId is required." }, 400);
   }
 
@@ -361,12 +432,12 @@ app.post("/api/checkout", async (c) => {
     "",
   );
   const money =
-    body.amount !== undefined && body.currency !== undefined
-      ? { amount: body.amount, currency: body.currency }
+    body.amount !== undefined || body.currency !== undefined
+      ? { amount: body.amount as number, currency: body.currency as string }
       : undefined;
 
   const session = await provider.createCheckout({
-    orderId: body.orderId.trim(),
+    orderId,
     money,
     subject: body.subject,
     productId: body.productId,
@@ -379,8 +450,8 @@ app.post("/api/checkout", async (c) => {
     payerOpenId: body.payerOpenId,
     clientIp: body.clientIp ?? c.req.header("cf-connecting-ip"),
     metadata: body.metadata,
-    successUrl: `${publicOrigin}/billing/return?order=${encodeURIComponent(body.orderId.trim())}`,
-    cancelUrl: `${publicOrigin}/billing/cancel?order=${encodeURIComponent(body.orderId.trim())}`,
+    successUrl: `${publicOrigin}/billing/return?order=${encodeURIComponent(orderId)}`,
+    cancelUrl: `${publicOrigin}/billing/cancel?order=${encodeURIComponent(orderId)}`,
   });
 
   return c.json(session, 201);
@@ -406,7 +477,7 @@ app.post("/api/orders/:channel/close", async (c) => {
   if (!isChannelName(channel)) {
     return c.json({ code: "validation", message: "Unsupported payment channel." }, 400);
   }
-  const body = (await c.req.json()) as { orderId?: string; providerOrderId?: string };
+  const body = await readJsonObject<{ orderId?: string; providerOrderId?: string }>(c.req);
   const provider = resolveProvider(channel, c.env);
   const result = await provider.closeOrder({
     orderId: body.orderId,
@@ -417,7 +488,7 @@ app.post("/api/orders/:channel/close", async (c) => {
 
 // 6. Create refund: POST /api/refunds
 app.post("/api/refunds", async (c) => {
-  const body = (await c.req.json()) as {
+  const body = await readJsonObject<{
     channel?: string;
     orderId?: string;
     providerOrderId?: string;
@@ -426,11 +497,13 @@ app.post("/api/refunds", async (c) => {
     currency?: string;
     totalOrderAmount?: number;
     reason?: string;
-  };
+  }>(c.req);
   if (!isChannelName(body.channel)) {
     return c.json({ code: "validation", message: "Unsupported payment channel." }, 400);
   }
-  if (!body.refundId?.trim() || body.amount === undefined || !body.currency?.trim()) {
+  const refundId = trimString(body.refundId);
+  const currency = trimString(body.currency);
+  if (!refundId || body.amount === undefined || !currency) {
     return c.json(
       { code: "validation", message: "refundId, amount, and currency are required." },
       400,
@@ -440,8 +513,8 @@ app.post("/api/refunds", async (c) => {
   const result = await provider.refund({
     orderId: body.orderId,
     providerOrderId: body.providerOrderId,
-    refundId: body.refundId.trim(),
-    money: { amount: body.amount, currency: body.currency },
+    refundId,
+    money: { amount: body.amount, currency },
     totalOrderAmount: body.totalOrderAmount,
     reason: body.reason,
   });
@@ -483,33 +556,40 @@ app.post("/api/subscriptions/:channel/:subscriptionId/cancel", async (c) => {
   if (!isChannelName(channel)) {
     return c.json({ code: "validation", message: "Unsupported payment channel." }, 400);
   }
-  const body = (await c.req.json().catch(() => ({}))) as { cancelAtPeriodEnd?: boolean };
+  const body = await readJsonObject<{ cancelAtPeriodEnd?: unknown }>(c.req, true);
+  if (body.cancelAtPeriodEnd !== undefined && typeof body.cancelAtPeriodEnd !== "boolean") {
+    return c.json(
+      { code: "validation", message: "cancelAtPeriodEnd must be a boolean when provided." },
+      400,
+    );
+  }
   const provider = resolveProvider(channel, c.env);
   const subscription = await provider.cancelSubscription({
     subscriptionId: c.req.param("subscriptionId"),
-    cancelAtPeriodEnd: Boolean(body.cancelAtPeriodEnd),
+    cancelAtPeriodEnd: body.cancelAtPeriodEnd === true,
   });
   return c.json(subscription);
 });
 
 // 10. Create self-serve customer billing portal session: POST /api/portal
 app.post("/api/portal", async (c) => {
-  const body = (await c.req.json()) as {
+  const body = await readJsonObject<{
     channel?: string;
     customerId?: string;
     returnUrl?: string;
-  };
+  }>(c.req);
   if (!isChannelName(body.channel)) {
     return c.json({ code: "validation", message: "Unsupported payment channel." }, 400);
   }
-  if (!body.customerId?.trim()) {
+  const customerId = trimString(body.customerId);
+  if (!customerId) {
     return c.json({ code: "validation", message: "customerId is required." }, 400);
   }
   const provider = resolveProvider(body.channel, c.env);
   const publicOrigin = c.env.PUBLIC_ORIGIN?.trim().replace(/\/+$/, "");
   const portal = await provider.createPortalSession({
-    customerId: body.customerId.trim(),
-    returnUrl: body.returnUrl ?? (publicOrigin ? `${publicOrigin}/billing` : undefined),
+    customerId,
+    returnUrl: trimString(body.returnUrl) ?? (publicOrigin ? `${publicOrigin}/billing` : undefined),
   });
   return c.json(portal, 201);
 });
