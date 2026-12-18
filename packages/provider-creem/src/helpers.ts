@@ -12,6 +12,7 @@ import {
   stringOrId,
   toIsoTimestamp,
   toStringRecord,
+  validateRuntimeMode,
 } from "@paykeel/core/internal";
 
 export const CREEM_PROVIDER_NAME = "creem";
@@ -25,15 +26,16 @@ export function detectCreemModeFromApiKey(apiKey: string): CreemMode | undefined
 }
 
 export function resolveCreemMode(apiKey: string, mode?: CreemMode): CreemMode {
+  const validatedMode = validateRuntimeMode(mode, CREEM_PROVIDER_NAME);
   const keyMode = detectCreemModeFromApiKey(apiKey);
-  if (mode && keyMode && mode !== keyMode) {
+  if (validatedMode && keyMode && validatedMode !== keyMode) {
     throw new PaymentError({
       code: "validation",
       provider: CREEM_PROVIDER_NAME,
-      message: `Creem API key prefix indicates "${keyMode}" mode, which conflicts with configured mode "${mode}".`,
+      message: `Creem API key prefix indicates "${keyMode}" mode, which conflicts with configured mode "${validatedMode}".`,
     });
   }
-  return mode ?? keyMode ?? "live";
+  return validatedMode ?? keyMode ?? "live";
 }
 
 /**

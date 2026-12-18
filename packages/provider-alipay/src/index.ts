@@ -16,7 +16,7 @@ import {
   type GetSubscriptionInput,
   mapHttpStatusToErrorCode,
   type NormalizedWebhookEvent,
-  normalizeCurrency,
+  normalizeMoney,
   type OrderStatus,
   PaymentError,
   type PaymentOrder,
@@ -30,12 +30,19 @@ import {
 } from "@paykeel/core";
 import {
   asString,
+  attachProviderMaxWebhookBodyBytes,
   concatBytes,
   isRecord,
   type JsonRecord,
+  normalizeBaseUrl,
+  normalizeMetadata,
   rsaSignSha256,
   rsaVerifySha256,
+  trimString,
   utf8ToBytes,
+  validateMaxBodyBytes,
+  validatePaymentType,
+  validateTimeoutMs,
 } from "@paykeel/core/internal";
 import {
   ALIPAY_PROVIDER_NAME,
@@ -97,6 +104,8 @@ export interface AlipayProviderConfig {
    * verified whenever present on the HTTP response.
    */
   requireResponseSignature?: boolean;
+  /** Maximum allowed raw webhook payload size in bytes (`0` disables limit). Defaults to `1048576` (1 MiB). */
+  maxWebhookBodyBytes?: number;
   /** Request timeout in milliseconds. Defaults to `15000`. */
   timeoutMs?: number;
   /** Optional custom `fetch` implementation for testing or instrumentation. */
@@ -108,21 +117,24 @@ export interface AlipayProviderConfig {
 }
 
 export function createAlipayProvider(config: AlipayProviderConfig): PaymentProvider {
-  if (!config.appId?.trim()) {
+  const rawAppId = trimString(config.appId);
+  if (!rawAppId) {
     throw new PaymentError({
       code: "validation",
       provider: ALIPAY_PROVIDER_NAME,
       message: "Alipay appId is required.",
     });
   }
-  if (!config.privateKey?.trim()) {
+  const rawPrivateKey = trimString(config.privateKey);
+  if (!rawPrivateKey) {
     throw new PaymentError({
       code: "validation",
       provider: ALIPAY_PROVIDER_NAME,
       message: "Alipay privateKey is required.",
     });
   }
-  if (!config.alipayPublicKey?.trim()) {
+  const rawAlipayPublicKey = trimString(config.alipayPublicKey);
+  if (!rawAlipayPublicKey) {
     throw new PaymentError({
       code: "validation",
       provider: ALIPAY_PROVIDER_NAME,
@@ -130,18 +142,32 @@ export function createAlipayProvider(config: AlipayProviderConfig): PaymentProvi
     });
   }
 
-  const appId = config.appId.trim();
-  const sellerId = config.sellerId?.trim();
-  const privateKey = config.privateKey.trim();
-  const alipayPublicKey = config.alipayPublicKey.trim();
-  const baseUrl = (config.baseUrl ?? (config.sandbox ? SANDBOX_GATEWAY : PROD_GATEWAY)).replace(
-    /\/+$/,
-    "",
+  const appId: string = rawAppId;
+  const privateKey: string = rawPrivateKey;
+  const alipayPublicKey: string = rawAlipayPublicKey;
+
+  const sellerId = trimString(config.sellerId);
+  const baseUrl = normalizeBaseUrl(
+    config.baseUrl,
+    config.sandbox ? SANDBOX_GATEWAY : PROD_GATEWAY,
+    ALIPAY_PROVIDER_NAME,
   );
-  const appAuthToken = config.appAuthToken?.trim();
+  const appAuthToken = trimString(config.appAuthToken);
+  const defaultNotifyUrl = trimString(config.defaultNotifyUrl);
   const redirectTarget = config.redirectTarget ?? "page";
+  if (redirectTarget !== "page" && redirectTarget !== "wap") {
+    throw new PaymentError({
+      code: "validation",
+      provider: ALIPAY_PROVIDER_NAME,
+      message: `Invalid Alipay redirectTarget "${String(redirectTarget)}". Expected "page" or "wap".`,
+    });
+  }
   const requireResponseSignature = Boolean(config.requireResponseSignature);
-  const timeoutMs = config.timeoutMs ?? 15_000;
+  const maxWebhookBodyBytes = validateMaxBodyBytes(
+    config.maxWebhookBodyBytes,
+    ALIPAY_PROVIDER_NAME,
+  );
+  const timeoutMs = validateTimeoutMs(config.timeoutMs, ALIPAY_PROVIDER_NAME);
   const fetchImpl = config.fetch;
   const nowFn = config.now ?? (() => Date.now());
   const nonceFn = config.nonce ?? (() => globalThis.crypto.randomUUID());
@@ -285,427 +311,450 @@ export function createAlipayProvider(config: AlipayProviderConfig): PaymentProvi
     return { data: parsed, text: response.rawText };
   }
 
-  return {
-    name: ALIPAY_PROVIDER_NAME,
-    capabilities: ALIPAY_CAPABILITIES,
+  return attachProviderMaxWebhookBodyBytes(
+    {
+      name: ALIPAY_PROVIDER_NAME,
+      capabilities: ALIPAY_CAPABILITIES,
 
-    async createCheckout(input: CreateCheckoutInput): Promise<CheckoutSession> {
-      const mode = input.mode ?? "qrcode";
-      assertCheckoutModeSupported(ALIPAY_PROVIDER_NAME, ALIPAY_CAPABILITIES, mode);
+      async createCheckout(input: CreateCheckoutInput): Promise<CheckoutSession> {
+        const mode = input.mode ?? "qrcode";
+        assertCheckoutModeSupported(ALIPAY_PROVIDER_NAME, ALIPAY_CAPABILITIES, mode);
 
-      const paymentType = input.paymentType ?? "one_time";
-      if (paymentType === "subscription") {
-        assertCapability(ALIPAY_PROVIDER_NAME, ALIPAY_CAPABILITIES.subscription, "subscription");
-      } else {
-        assertCapability(
-          ALIPAY_PROVIDER_NAME,
-          ALIPAY_CAPABILITIES.oneTimePayment,
-          "oneTimePayment",
-        );
-      }
+        const paymentType = validatePaymentType(input.paymentType, ALIPAY_PROVIDER_NAME);
+        if (paymentType === "subscription") {
+          assertCapability(ALIPAY_PROVIDER_NAME, ALIPAY_CAPABILITIES.subscription, "subscription");
+        } else {
+          assertCapability(
+            ALIPAY_PROVIDER_NAME,
+            ALIPAY_CAPABILITIES.oneTimePayment,
+            "oneTimePayment",
+          );
+        }
 
-      if (!input.money) {
-        throw new PaymentError({
-          code: "validation",
-          provider: ALIPAY_PROVIDER_NAME,
-          message: "money { amount, currency } is required to create an Alipay checkout.",
-        });
-      }
+        if (!input.money) {
+          throw new PaymentError({
+            code: "validation",
+            provider: ALIPAY_PROVIDER_NAME,
+            message: "money { amount, currency } is required to create an Alipay checkout.",
+          });
+        }
 
-      const currency = normalizeCurrency(input.money.currency, ALIPAY_PROVIDER_NAME);
-      if (currency !== "CNY") {
-        throw new PaymentError({
-          code: "validation",
-          provider: ALIPAY_PROVIDER_NAME,
-          message: `Alipay domestic OpenAPI V3 expects currency "CNY" (received "${currency}").`,
-        });
-      }
+        const money = normalizeMoney(input.money, { provider: ALIPAY_PROVIDER_NAME });
+        if (money.currency !== "CNY") {
+          throw new PaymentError({
+            code: "validation",
+            provider: ALIPAY_PROVIDER_NAME,
+            message: `Alipay domestic OpenAPI V3 expects currency "CNY" (received "${money.currency}").`,
+          });
+        }
 
-      if (!input.orderId?.trim()) {
-        throw new PaymentError({
-          code: "validation",
-          provider: ALIPAY_PROVIDER_NAME,
-          message: "orderId is required to create an Alipay checkout.",
-        });
-      }
-      if (!input.subject?.trim()) {
-        throw new PaymentError({
-          code: "validation",
-          provider: ALIPAY_PROVIDER_NAME,
-          message: "subject is required to create an Alipay checkout.",
-        });
-      }
+        const orderId = trimString(input.orderId);
+        if (!orderId) {
+          throw new PaymentError({
+            code: "validation",
+            provider: ALIPAY_PROVIDER_NAME,
+            message: "orderId is required to create an Alipay checkout.",
+          });
+        }
+        const subject = trimString(input.subject);
+        if (!subject) {
+          throw new PaymentError({
+            code: "validation",
+            provider: ALIPAY_PROVIDER_NAME,
+            message: "subject is required to create an Alipay checkout.",
+          });
+        }
 
-      const orderId = input.orderId.trim();
-      const subject = input.subject.trim();
-      const totalAmount = fenToYuan(input.money.amount);
-      const notifyUrl = input.notifyUrl?.trim() || config.defaultNotifyUrl?.trim();
-      const passbackParams = encodePassbackParams(input.metadata);
-      const timeExpire = input.expiresAt ? formatAlipayCstTimestamp(input.expiresAt) : undefined;
-      const expiresAtIso = input.expiresAt
-        ? new Date(
-            input.expiresAt instanceof Date ? input.expiresAt.getTime() : input.expiresAt,
-          ).toISOString()
-        : undefined;
+        const description = trimString(input.description);
+        const successUrl = trimString(input.successUrl);
+        const cancelUrl = trimString(input.cancelUrl);
+        const totalAmount = fenToYuan(money.amount);
+        const notifyUrl = trimString(input.notifyUrl) ?? defaultNotifyUrl;
+        const validatedMetadata = normalizeMetadata(input.metadata, ALIPAY_PROVIDER_NAME);
+        const passbackParams = encodePassbackParams(validatedMetadata);
+        const timeExpire =
+          input.expiresAt !== undefined ? formatAlipayCstTimestamp(input.expiresAt) : undefined;
+        const expiresAtIso =
+          input.expiresAt !== undefined
+            ? new Date(
+                input.expiresAt instanceof Date ? input.expiresAt.getTime() : input.expiresAt,
+              ).toISOString()
+            : undefined;
 
-      if (mode === "qrcode") {
-        const body: Record<string, unknown> = {
+        if (mode === "qrcode") {
+          const body: Record<string, unknown> = {
+            out_trade_no: orderId,
+            total_amount: totalAmount,
+            subject,
+            ...(description ? { body: description } : {}),
+            ...(timeExpire ? { time_expire: timeExpire } : {}),
+            ...(passbackParams ? { passback_params: passbackParams } : {}),
+            ...(notifyUrl ? { notify_url: notifyUrl } : {}),
+          };
+
+          const { data } = await requestAlipay({
+            method: "POST",
+            path: "/v3/alipay/trade/precreate",
+            operation: "write",
+            body,
+          });
+
+          const qrCode = asString(data.qr_code);
+          if (!qrCode) {
+            throw new PaymentError({
+              code: "provider_error",
+              provider: ALIPAY_PROVIDER_NAME,
+              message: "Alipay precreate response did not include qr_code.",
+              raw: data,
+            });
+          }
+
+          // Alipay does not issue `trade_no` until the buyer scans and creates a trade;
+          // leave `providerOrderId` undefined and reconcile pending orders by `orderId`.
+          return {
+            provider: ALIPAY_PROVIDER_NAME,
+            orderId: asString(data.out_trade_no) ?? orderId,
+            mode: "qrcode",
+            qrCodeUrl: qrCode,
+            expiresAt: expiresAtIso,
+            raw: data,
+          };
+        }
+
+        // Official Alipay PC (`alipay.trade.page.pay`) and Mobile WAP (`alipay.trade.wap.pay`)
+        // redirect flows (`pageExecute(..., "GET")`): build a locally RSA2-signed `gateway.do` URL.
+        const resolvedTarget = trimString(validatedMetadata?.alipay_target) ?? redirectTarget;
+        if (resolvedTarget !== "page" && resolvedTarget !== "wap") {
+          throw new PaymentError({
+            code: "validation",
+            provider: ALIPAY_PROVIDER_NAME,
+            message: `Invalid Alipay redirect target "${resolvedTarget}". Expected "page" or "wap".`,
+          });
+        }
+        const isWap = resolvedTarget === "wap";
+        const method = isWap ? "alipay.trade.wap.pay" : "alipay.trade.page.pay";
+        const bizContent = JSON.stringify({
           out_trade_no: orderId,
           total_amount: totalAmount,
           subject,
-          ...(input.description ? { body: input.description } : {}),
+          product_code: isWap ? "QUICK_WAP_WAY" : "FAST_INSTANT_TRADE_PAY",
+          ...(description ? { body: description } : {}),
+          ...(isWap && cancelUrl ? { quit_url: cancelUrl } : {}),
           ...(timeExpire ? { time_expire: timeExpire } : {}),
           ...(passbackParams ? { passback_params: passbackParams } : {}),
-          ...(notifyUrl ? { notify_url: notifyUrl } : {}),
+        });
+
+        const gatewayParams: Record<string, string | undefined> = {
+          app_id: appId,
+          method,
+          format: "JSON",
+          charset: "utf-8",
+          sign_type: "RSA2",
+          timestamp: formatAlipayCstTimestamp(nowFn()),
+          version: "1.0",
+          return_url: successUrl,
+          notify_url: notifyUrl,
+          app_auth_token: appAuthToken,
+          biz_content: bizContent,
         };
+
+        const signContent = buildAlipayGatewayRequestSignContent(gatewayParams);
+        const sign = await rsaSignSha256(privateKey, signContent, ALIPAY_PROVIDER_NAME);
+
+        const query = new URLSearchParams();
+        for (const [k, v] of Object.entries(gatewayParams)) {
+          if (v !== undefined && v.length > 0) {
+            query.set(k, v);
+          }
+        }
+        query.set("sign", sign);
+
+        const checkoutUrl = `${baseUrl}/gateway.do?${query.toString()}`;
+        return {
+          provider: ALIPAY_PROVIDER_NAME,
+          orderId,
+          mode: "redirect",
+          checkoutUrl,
+          expiresAt: expiresAtIso,
+          raw: { method, params: gatewayParams, sign },
+        };
+      },
+
+      async getOrder(input: GetOrderInput): Promise<PaymentOrder> {
+        const outTradeNo = trimString(input.orderId);
+        const tradeNo = trimString(input.providerOrderId);
+        if (!outTradeNo && !tradeNo) {
+          throw new PaymentError({
+            code: "validation",
+            provider: ALIPAY_PROVIDER_NAME,
+            message:
+              "Either orderId (out_trade_no) or providerOrderId (trade_no) is required for Alipay getOrder().",
+          });
+        }
 
         const { data } = await requestAlipay({
           method: "POST",
-          path: "/v3/alipay/trade/precreate",
-          operation: "write",
-          body,
+          path: "/v3/alipay/trade/query",
+          operation: "read",
+          body: {
+            ...(outTradeNo ? { out_trade_no: outTradeNo } : {}),
+            ...(tradeNo ? { trade_no: tradeNo } : {}),
+          },
         });
 
-        const qrCode = asString(data.qr_code);
-        if (!qrCode) {
+        const baseStatus = mapAlipayTradeStatus(asString(data.trade_status));
+        const amount = yuanToFen(asString(data.total_amount));
+        const sendPayDate = asString(data.send_pay_date);
+        // Standard Alipay `/v3/alipay/trade/query` omits `refund_amount`.
+        // Only parse `explicitRefundedAmount` when explicitly present in the payload.
+        const explicitRefundedAmount =
+          typeof data.refund_amount === "string" && data.refund_amount.length > 0
+            ? yuanToFen(data.refund_amount)
+            : undefined;
+
+        // On Alipay, `TRADE_CLOSED` represents either:
+        // 1) an unpaid order closed by timeout or `closeOrder()` (`send_pay_date` is absent), OR
+        // 2) a paid order closed upon 100% full refund (`send_pay_date` is present, while
+        //    standard `trade/query` omits `refund_amount`).
+        const status: OrderStatus =
+          explicitRefundedAmount !== undefined
+            ? explicitRefundedAmount > 0
+              ? baseStatus === "succeeded"
+                ? amount > 0 && explicitRefundedAmount >= amount
+                  ? "refunded"
+                  : "partially_refunded"
+                : baseStatus === "closed" && amount > 0 && explicitRefundedAmount >= amount
+                  ? "refunded"
+                  : baseStatus
+              : baseStatus
+            : baseStatus === "closed" && sendPayDate
+              ? "refunded"
+              : baseStatus;
+
+        const refundedAmount =
+          explicitRefundedAmount ?? (status === "refunded" && amount > 0 ? amount : undefined);
+
+        return {
+          provider: ALIPAY_PROVIDER_NAME,
+          orderId: asString(data.out_trade_no) ?? outTradeNo ?? "",
+          providerOrderId: asString(data.trade_no) ?? tradeNo ?? "",
+          status,
+          money: { amount, currency: "CNY" },
+          refundedAmount,
+          paidAt: sendPayDate ? toIsoFromAlipayTime(sendPayDate, nowFn()) : undefined,
+          customerId: asString(data.buyer_open_id) ?? asString(data.buyer_user_id),
+          metadata: decodePassbackParams(asString(data.passback_params)),
+          raw: data,
+        };
+      },
+
+      async closeOrder(input: CloseOrderInput): Promise<CloseOrderResult> {
+        assertCapability(ALIPAY_PROVIDER_NAME, ALIPAY_CAPABILITIES.closeOrder, "closeOrder");
+        const outTradeNo = trimString(input.orderId);
+        const tradeNo = trimString(input.providerOrderId);
+        if (!outTradeNo && !tradeNo) {
           throw new PaymentError({
-            code: "provider_error",
+            code: "validation",
             provider: ALIPAY_PROVIDER_NAME,
-            message: "Alipay precreate response did not include qr_code.",
+            message: "Either orderId or providerOrderId is required for Alipay closeOrder().",
+          });
+        }
+
+        const { data } = await requestAlipay({
+          method: "POST",
+          path: "/v3/alipay/trade/close",
+          operation: "write",
+          body: {
+            ...(outTradeNo ? { out_trade_no: outTradeNo } : {}),
+            ...(tradeNo ? { trade_no: tradeNo } : {}),
+          },
+        });
+
+        return {
+          provider: ALIPAY_PROVIDER_NAME,
+          orderId: asString(data.out_trade_no) ?? outTradeNo,
+          providerOrderId: asString(data.trade_no) ?? tradeNo,
+          closed: true,
+          raw: data,
+        };
+      },
+
+      async refund(input: RefundInput): Promise<RefundResult> {
+        assertCapability(ALIPAY_PROVIDER_NAME, ALIPAY_CAPABILITIES.refund, "refund");
+        const refundId = trimString(input.refundId);
+        if (!refundId) {
+          throw new PaymentError({
+            code: "validation",
+            provider: ALIPAY_PROVIDER_NAME,
+            message: "refundId (out_request_no) is required for idempotent Alipay refunds.",
+          });
+        }
+        const money = normalizeMoney(input.money, { provider: ALIPAY_PROVIDER_NAME });
+        if (money.currency !== "CNY") {
+          throw new PaymentError({
+            code: "validation",
+            provider: ALIPAY_PROVIDER_NAME,
+            message: `Alipay refund expects currency "CNY" (received "${money.currency}").`,
+          });
+        }
+
+        const outTradeNo = trimString(input.orderId);
+        const tradeNo = trimString(input.providerOrderId);
+        if (!outTradeNo && !tradeNo) {
+          throw new PaymentError({
+            code: "validation",
+            provider: ALIPAY_PROVIDER_NAME,
+            message: "Either orderId or providerOrderId is required for Alipay refund().",
+          });
+        }
+
+        const reason = trimString(input.reason);
+        normalizeMetadata(input.metadata, ALIPAY_PROVIDER_NAME);
+        const refundAmount = fenToYuan(money.amount);
+        const { data } = await requestAlipay({
+          method: "POST",
+          path: "/v3/alipay/trade/refund",
+          operation: "write",
+          body: {
+            ...(outTradeNo ? { out_trade_no: outTradeNo } : {}),
+            ...(tradeNo ? { trade_no: tradeNo } : {}),
+            refund_amount: refundAmount,
+            out_request_no: refundId,
+            ...(reason ? { refund_reason: reason } : {}),
+          },
+        });
+
+        // Note: Alipay's `refund_fee` field in the response is the CUMULATIVE refunded total
+        // across the entire order, NOT this single refund request's delta. Always preserve
+        // `money.amount` as `RefundResult.money.amount`.
+        const fundChange = asString(data.fund_change);
+        return {
+          provider: ALIPAY_PROVIDER_NAME,
+          refundId,
+          providerRefundId: asString(data.trade_no) ? `${data.trade_no}:${refundId}` : refundId,
+          orderId: asString(data.out_trade_no) ?? outTradeNo,
+          providerOrderId: asString(data.trade_no) ?? tradeNo,
+          status: fundChange === "Y" || fundChange === "N" ? "succeeded" : "pending",
+          money: {
+            amount: money.amount,
+            currency: "CNY",
+          },
+          raw: data,
+        };
+      },
+
+      async getRefund(input: GetRefundInput): Promise<RefundResult> {
+        assertCapability(ALIPAY_PROVIDER_NAME, ALIPAY_CAPABILITIES.refund, "refund");
+        const outRequestNo = trimString(input.refundId);
+        const outTradeNo = trimString(input.orderId);
+        const tradeNo = trimString(input.providerOrderId);
+
+        if (!outRequestNo) {
+          throw new PaymentError({
+            code: "validation",
+            provider: ALIPAY_PROVIDER_NAME,
+            message: "refundId (out_request_no) is required for Alipay getRefund().",
+          });
+        }
+        if (!outTradeNo && !tradeNo) {
+          throw new PaymentError({
+            code: "validation",
+            provider: ALIPAY_PROVIDER_NAME,
+            message:
+              "Either orderId (out_trade_no) or providerOrderId (trade_no) is required for Alipay getRefund().",
+          });
+        }
+
+        const { data } = await requestAlipay({
+          method: "POST",
+          path: "/v3/alipay/trade/fastpay/refund/query",
+          operation: "read",
+          body: {
+            ...(outTradeNo ? { out_trade_no: outTradeNo } : {}),
+            ...(tradeNo ? { trade_no: tradeNo } : {}),
+            out_request_no: outRequestNo,
+          },
+        });
+
+        const returnedRefundAmount = asString(data.refund_amount);
+        const returnedOutRequestNo = asString(data.out_request_no);
+        const refundStatus = asString(data.refund_status);
+        if (!returnedRefundAmount && !returnedOutRequestNo && !refundStatus) {
+          throw new PaymentError({
+            code: "not_found",
+            provider: ALIPAY_PROVIDER_NAME,
+            message: `Alipay refund "${outRequestNo}" was not found.`,
             raw: data,
           });
         }
 
-        // Alipay does not issue `trade_no` until the buyer scans and creates a trade;
-        // leave `providerOrderId` undefined and reconcile pending orders by `orderId`.
+        let status: RefundStatus = "pending";
+        if (refundStatus === "REFUND_SUCCESS" || (!refundStatus && returnedRefundAmount)) {
+          status = "succeeded";
+        } else if (refundStatus === "REFUND_FAILED") {
+          status = "failed";
+        }
+
+        const resolvedTradeNo = asString(data.trade_no) ?? tradeNo;
+        const resolvedRefundId = returnedOutRequestNo ?? outRequestNo;
         return {
           provider: ALIPAY_PROVIDER_NAME,
-          orderId: asString(data.out_trade_no) ?? orderId,
-          mode: "qrcode",
-          qrCodeUrl: qrCode,
-          expiresAt: expiresAtIso,
+          refundId: resolvedRefundId,
+          providerRefundId: resolvedTradeNo
+            ? `${resolvedTradeNo}:${resolvedRefundId}`
+            : resolvedRefundId,
+          orderId: asString(data.out_trade_no) ?? outTradeNo,
+          providerOrderId: resolvedTradeNo,
+          status,
+          money: {
+            amount: returnedRefundAmount ? yuanToFen(returnedRefundAmount) : 0,
+            currency: "CNY",
+          },
           raw: data,
         };
-      }
+      },
 
-      // Official Alipay PC (`alipay.trade.page.pay`) and Mobile WAP (`alipay.trade.wap.pay`)
-      // redirect flows (`pageExecute(..., "GET")`): build a locally RSA2-signed `gateway.do` URL.
-      const resolvedTarget = input.metadata?.alipay_target ?? redirectTarget;
-      const isWap = resolvedTarget === "wap";
-      const method = isWap ? "alipay.trade.wap.pay" : "alipay.trade.page.pay";
-      const bizContent = JSON.stringify({
-        out_trade_no: orderId,
-        total_amount: totalAmount,
-        subject,
-        product_code: isWap ? "QUICK_WAP_WAY" : "FAST_INSTANT_TRADE_PAY",
-        ...(input.description ? { body: input.description } : {}),
-        ...(isWap && input.cancelUrl ? { quit_url: input.cancelUrl } : {}),
-        ...(timeExpire ? { time_expire: timeExpire } : {}),
-        ...(passbackParams ? { passback_params: passbackParams } : {}),
-      });
-
-      const gatewayParams: Record<string, string | undefined> = {
-        app_id: appId,
-        method,
-        format: "JSON",
-        charset: "utf-8",
-        sign_type: "RSA2",
-        timestamp: formatAlipayCstTimestamp(nowFn()),
-        version: "1.0",
-        return_url: input.successUrl,
-        notify_url: notifyUrl,
-        app_auth_token: appAuthToken,
-        biz_content: bizContent,
-      };
-
-      const signContent = buildAlipayGatewayRequestSignContent(gatewayParams);
-      const sign = await rsaSignSha256(privateKey, signContent, ALIPAY_PROVIDER_NAME);
-
-      const query = new URLSearchParams();
-      for (const [k, v] of Object.entries(gatewayParams)) {
-        if (v !== undefined && v.length > 0) {
-          query.set(k, v);
-        }
-      }
-      query.set("sign", sign);
-
-      const checkoutUrl = `${baseUrl}/gateway.do?${query.toString()}`;
-      return {
-        provider: ALIPAY_PROVIDER_NAME,
-        orderId,
-        mode: "redirect",
-        checkoutUrl,
-        expiresAt: expiresAtIso,
-        raw: { method, params: gatewayParams, sign },
-      };
-    },
-
-    async getOrder(input: GetOrderInput): Promise<PaymentOrder> {
-      const outTradeNo = input.orderId?.trim();
-      const tradeNo = input.providerOrderId?.trim();
-      if (!outTradeNo && !tradeNo) {
+      async getSubscription(_input: GetSubscriptionInput): Promise<Subscription> {
+        assertCapability(ALIPAY_PROVIDER_NAME, ALIPAY_CAPABILITIES.subscription, "subscription");
         throw new PaymentError({
-          code: "validation",
+          code: "unsupported",
           provider: ALIPAY_PROVIDER_NAME,
-          message:
-            "Either orderId (out_trade_no) or providerOrderId (trade_no) is required for Alipay getOrder().",
+          message: "Unsupported.",
         });
-      }
+      },
 
-      const { data } = await requestAlipay({
-        method: "POST",
-        path: "/v3/alipay/trade/query",
-        operation: "read",
-        body: {
-          ...(outTradeNo ? { out_trade_no: outTradeNo } : {}),
-          ...(tradeNo ? { trade_no: tradeNo } : {}),
-        },
-      });
-
-      const baseStatus = mapAlipayTradeStatus(asString(data.trade_status));
-      const amount = yuanToFen(asString(data.total_amount));
-      const sendPayDate = asString(data.send_pay_date);
-      // Standard Alipay `/v3/alipay/trade/query` omits `refund_amount`.
-      // Only parse `explicitRefundedAmount` when explicitly present in the payload.
-      const explicitRefundedAmount =
-        typeof data.refund_amount === "string" && data.refund_amount.length > 0
-          ? yuanToFen(data.refund_amount)
-          : undefined;
-
-      // On Alipay, `TRADE_CLOSED` represents either:
-      // 1) an unpaid order closed by timeout or `closeOrder()` (`send_pay_date` is absent), OR
-      // 2) a paid order closed upon 100% full refund (`send_pay_date` is present, while
-      //    standard `trade/query` omits `refund_amount`).
-      const status: OrderStatus =
-        explicitRefundedAmount !== undefined
-          ? explicitRefundedAmount > 0
-            ? baseStatus === "succeeded"
-              ? amount > 0 && explicitRefundedAmount >= amount
-                ? "refunded"
-                : "partially_refunded"
-              : baseStatus === "closed" && amount > 0 && explicitRefundedAmount >= amount
-                ? "refunded"
-                : baseStatus
-            : baseStatus
-          : baseStatus === "closed" && sendPayDate
-            ? "refunded"
-            : baseStatus;
-
-      const refundedAmount =
-        explicitRefundedAmount ?? (status === "refunded" && amount > 0 ? amount : undefined);
-
-      return {
-        provider: ALIPAY_PROVIDER_NAME,
-        orderId: asString(data.out_trade_no) ?? outTradeNo ?? "",
-        providerOrderId: asString(data.trade_no) ?? tradeNo ?? "",
-        status,
-        money: { amount, currency: "CNY" },
-        refundedAmount,
-        paidAt: sendPayDate ? toIsoFromAlipayTime(sendPayDate, nowFn()) : undefined,
-        customerId: asString(data.buyer_open_id) ?? asString(data.buyer_user_id),
-        metadata: decodePassbackParams(asString(data.passback_params)),
-        raw: data,
-      };
-    },
-
-    async closeOrder(input: CloseOrderInput): Promise<CloseOrderResult> {
-      assertCapability(ALIPAY_PROVIDER_NAME, ALIPAY_CAPABILITIES.closeOrder, "closeOrder");
-      const outTradeNo = input.orderId?.trim();
-      const tradeNo = input.providerOrderId?.trim();
-      if (!outTradeNo && !tradeNo) {
+      async cancelSubscription(_input: CancelSubscriptionInput): Promise<Subscription> {
+        assertCapability(ALIPAY_PROVIDER_NAME, ALIPAY_CAPABILITIES.subscription, "subscription");
         throw new PaymentError({
-          code: "validation",
+          code: "unsupported",
           provider: ALIPAY_PROVIDER_NAME,
-          message: "Either orderId or providerOrderId is required for Alipay closeOrder().",
+          message: "Unsupported.",
         });
-      }
+      },
 
-      const { data } = await requestAlipay({
-        method: "POST",
-        path: "/v3/alipay/trade/close",
-        operation: "write",
-        body: {
-          ...(outTradeNo ? { out_trade_no: outTradeNo } : {}),
-          ...(tradeNo ? { trade_no: tradeNo } : {}),
-        },
-      });
-
-      return {
-        provider: ALIPAY_PROVIDER_NAME,
-        orderId: asString(data.out_trade_no) ?? outTradeNo,
-        providerOrderId: asString(data.trade_no) ?? tradeNo,
-        closed: true,
-        raw: data,
-      };
-    },
-
-    async refund(input: RefundInput): Promise<RefundResult> {
-      assertCapability(ALIPAY_PROVIDER_NAME, ALIPAY_CAPABILITIES.refund, "refund");
-      if (!input.refundId?.trim()) {
+      async createPortalSession(_input: CreatePortalSessionInput): Promise<PortalSession> {
+        assertCapability(
+          ALIPAY_PROVIDER_NAME,
+          ALIPAY_CAPABILITIES.customerPortal,
+          "customerPortal",
+        );
         throw new PaymentError({
-          code: "validation",
+          code: "unsupported",
           provider: ALIPAY_PROVIDER_NAME,
-          message: "refundId (out_request_no) is required for idempotent Alipay refunds.",
+          message: "Unsupported.",
         });
-      }
-      const currency = normalizeCurrency(input.money.currency, ALIPAY_PROVIDER_NAME);
-      if (currency !== "CNY") {
-        throw new PaymentError({
-          code: "validation",
-          provider: ALIPAY_PROVIDER_NAME,
-          message: `Alipay refund expects currency "CNY" (received "${currency}").`,
+      },
+
+      async verifyAndParseWebhook(input: WebhookInput): Promise<NormalizedWebhookEvent> {
+        return verifyAndParseAlipayWebhook(input, {
+          appId,
+          sellerId,
+          alipayPublicKey,
+          maxWebhookBodyBytes,
+          nowFn,
         });
-      }
-
-      const outTradeNo = input.orderId?.trim();
-      const tradeNo = input.providerOrderId?.trim();
-      if (!outTradeNo && !tradeNo) {
-        throw new PaymentError({
-          code: "validation",
-          provider: ALIPAY_PROVIDER_NAME,
-          message: "Either orderId or providerOrderId is required for Alipay refund().",
-        });
-      }
-
-      const refundId = input.refundId.trim();
-      const refundAmount = fenToYuan(input.money.amount);
-      const { data } = await requestAlipay({
-        method: "POST",
-        path: "/v3/alipay/trade/refund",
-        operation: "write",
-        body: {
-          ...(outTradeNo ? { out_trade_no: outTradeNo } : {}),
-          ...(tradeNo ? { trade_no: tradeNo } : {}),
-          refund_amount: refundAmount,
-          out_request_no: refundId,
-          ...(input.reason ? { refund_reason: input.reason } : {}),
-        },
-      });
-
-      // Note: Alipay's `refund_fee` field in the response is the CUMULATIVE refunded total
-      // across the entire order, NOT this single refund request's delta. Always preserve
-      // `input.money.amount` as `RefundResult.money.amount`.
-      const fundChange = asString(data.fund_change);
-      return {
-        provider: ALIPAY_PROVIDER_NAME,
-        refundId,
-        providerRefundId: asString(data.trade_no) ? `${data.trade_no}:${refundId}` : refundId,
-        orderId: asString(data.out_trade_no) ?? outTradeNo,
-        providerOrderId: asString(data.trade_no) ?? tradeNo,
-        status: fundChange === "Y" || fundChange === "N" ? "succeeded" : "pending",
-        money: {
-          amount: input.money.amount,
-          currency: "CNY",
-        },
-        raw: data,
-      };
+      },
     },
-
-    async getRefund(input: GetRefundInput): Promise<RefundResult> {
-      assertCapability(ALIPAY_PROVIDER_NAME, ALIPAY_CAPABILITIES.refund, "refund");
-      const outRequestNo = input.refundId?.trim();
-      const outTradeNo = input.orderId?.trim();
-      const tradeNo = input.providerOrderId?.trim();
-
-      if (!outRequestNo) {
-        throw new PaymentError({
-          code: "validation",
-          provider: ALIPAY_PROVIDER_NAME,
-          message: "refundId (out_request_no) is required for Alipay getRefund().",
-        });
-      }
-      if (!outTradeNo && !tradeNo) {
-        throw new PaymentError({
-          code: "validation",
-          provider: ALIPAY_PROVIDER_NAME,
-          message:
-            "Either orderId (out_trade_no) or providerOrderId (trade_no) is required for Alipay getRefund().",
-        });
-      }
-
-      const { data } = await requestAlipay({
-        method: "POST",
-        path: "/v3/alipay/trade/fastpay/refund/query",
-        operation: "read",
-        body: {
-          ...(outTradeNo ? { out_trade_no: outTradeNo } : {}),
-          ...(tradeNo ? { trade_no: tradeNo } : {}),
-          out_request_no: outRequestNo,
-        },
-      });
-
-      const returnedRefundAmount = asString(data.refund_amount);
-      const returnedOutRequestNo = asString(data.out_request_no);
-      const refundStatus = asString(data.refund_status);
-      if (!returnedRefundAmount && !returnedOutRequestNo && !refundStatus) {
-        throw new PaymentError({
-          code: "not_found",
-          provider: ALIPAY_PROVIDER_NAME,
-          message: `Alipay refund "${outRequestNo}" was not found.`,
-          raw: data,
-        });
-      }
-
-      let status: RefundStatus = "pending";
-      if (refundStatus === "REFUND_SUCCESS" || (!refundStatus && returnedRefundAmount)) {
-        status = "succeeded";
-      } else if (refundStatus === "REFUND_FAILED") {
-        status = "failed";
-      }
-
-      const resolvedTradeNo = asString(data.trade_no) ?? tradeNo;
-      const resolvedRefundId = returnedOutRequestNo ?? outRequestNo;
-      return {
-        provider: ALIPAY_PROVIDER_NAME,
-        refundId: resolvedRefundId,
-        providerRefundId: resolvedTradeNo
-          ? `${resolvedTradeNo}:${resolvedRefundId}`
-          : resolvedRefundId,
-        orderId: asString(data.out_trade_no) ?? outTradeNo,
-        providerOrderId: resolvedTradeNo,
-        status,
-        money: {
-          amount: returnedRefundAmount ? yuanToFen(returnedRefundAmount) : 0,
-          currency: "CNY",
-        },
-        raw: data,
-      };
-    },
-
-    async getSubscription(_input: GetSubscriptionInput): Promise<Subscription> {
-      assertCapability(ALIPAY_PROVIDER_NAME, ALIPAY_CAPABILITIES.subscription, "subscription");
-      throw new PaymentError({
-        code: "unsupported",
-        provider: ALIPAY_PROVIDER_NAME,
-        message: "Unsupported.",
-      });
-    },
-
-    async cancelSubscription(_input: CancelSubscriptionInput): Promise<Subscription> {
-      assertCapability(ALIPAY_PROVIDER_NAME, ALIPAY_CAPABILITIES.subscription, "subscription");
-      throw new PaymentError({
-        code: "unsupported",
-        provider: ALIPAY_PROVIDER_NAME,
-        message: "Unsupported.",
-      });
-    },
-
-    async createPortalSession(_input: CreatePortalSessionInput): Promise<PortalSession> {
-      assertCapability(ALIPAY_PROVIDER_NAME, ALIPAY_CAPABILITIES.customerPortal, "customerPortal");
-      throw new PaymentError({
-        code: "unsupported",
-        provider: ALIPAY_PROVIDER_NAME,
-        message: "Unsupported.",
-      });
-    },
-
-    async verifyAndParseWebhook(input: WebhookInput): Promise<NormalizedWebhookEvent> {
-      return verifyAndParseAlipayWebhook(input, {
-        appId,
-        sellerId,
-        alipayPublicKey,
-        nowFn,
-      });
-    },
-  };
+    maxWebhookBodyBytes,
+  );
 }

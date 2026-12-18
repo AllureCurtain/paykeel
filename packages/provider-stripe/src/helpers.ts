@@ -14,6 +14,7 @@ import {
   stringOrId,
   toStringRecord,
   unixSecondsToIso,
+  validateRuntimeMode,
 } from "@paykeel/core/internal";
 
 export const STRIPE_PROVIDER_NAME = "stripe";
@@ -27,15 +28,16 @@ export function detectStripeModeFromApiKey(apiKey: string): StripeMode | undefin
 }
 
 export function resolveStripeMode(apiKey: string, mode?: StripeMode): StripeMode | undefined {
+  const validatedMode = validateRuntimeMode(mode, STRIPE_PROVIDER_NAME);
   const keyMode = detectStripeModeFromApiKey(apiKey);
-  if (mode && keyMode && mode !== keyMode) {
+  if (validatedMode && keyMode && validatedMode !== keyMode) {
     throw new PaymentError({
       code: "validation",
       provider: STRIPE_PROVIDER_NAME,
-      message: `Stripe API key prefix indicates "${keyMode}" mode, which conflicts with configured mode "${mode}".`,
+      message: `Stripe API key prefix indicates "${keyMode}" mode, which conflicts with configured mode "${validatedMode}".`,
     });
   }
-  return mode ?? keyMode;
+  return validatedMode ?? keyMode;
 }
 
 export function assertStripeLivemode(

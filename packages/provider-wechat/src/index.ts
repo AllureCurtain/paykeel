@@ -17,6 +17,7 @@ import {
   mapHttpStatusToErrorCode,
   type NormalizedWebhookEvent,
   normalizeCurrency,
+  normalizeMoney,
   PaymentError,
   type PaymentOrder,
   type PaymentProvider,
@@ -29,12 +30,20 @@ import {
 import {
   asNumber,
   asString,
+  attachProviderMaxWebhookBodyBytes,
   formatRfc3339CstTimestamp,
   isRecord,
   type JsonRecord,
+  normalizeBaseUrl,
+  normalizeMetadata,
   rsaSignSha256,
   toIsoTimestamp,
+  trimString,
   utf8ToBytes,
+  validateMaxBodyBytes,
+  validatePaymentType,
+  validateTimeoutMs,
+  validateWebhookToleranceSeconds,
 } from "@paykeel/core/internal";
 import {
   buildWechatAuthHeader,
@@ -97,6 +106,8 @@ export interface WechatPayProviderConfig {
   requireResponseSignature?: boolean;
   /** Maximum allowed clock skew in seconds for webhook timestamp replay protection. Defaults to `300`. */
   webhookToleranceSeconds?: number;
+  /** Maximum allowed raw webhook payload size in bytes (`0` disables limit). Defaults to `1048576` (1 MiB). */
+  maxWebhookBodyBytes?: number;
   /** Custom API base URL override (defaults to `https://api.mch.weixin.qq.com`). */
   baseUrl?: string;
   /** Request timeout in milliseconds. Defaults to `15000`. */
@@ -110,42 +121,59 @@ export interface WechatPayProviderConfig {
 }
 
 export function createWechatPayProvider(config: WechatPayProviderConfig): PaymentProvider {
-  if (!config.appId?.trim()) {
+  const rawAppId = trimString(config.appId);
+  if (!rawAppId) {
     throw new PaymentError({
       code: "validation",
       provider: WECHAT_PROVIDER_NAME,
       message: "WeChat Pay appId is required.",
     });
   }
-  if (!config.mchId?.trim()) {
+  const rawMchId = trimString(config.mchId);
+  if (!rawMchId) {
     throw new PaymentError({
       code: "validation",
       provider: WECHAT_PROVIDER_NAME,
       message: "WeChat Pay mchId is required.",
     });
   }
-  if (!config.mchSerialNo?.trim()) {
+  const rawMchSerialNo = trimString(config.mchSerialNo);
+  if (!rawMchSerialNo) {
     throw new PaymentError({
       code: "validation",
       provider: WECHAT_PROVIDER_NAME,
       message: "WeChat Pay mchSerialNo is required.",
     });
   }
-  if (!config.privateKey?.trim()) {
+  const rawPrivateKey = trimString(config.privateKey);
+  if (!rawPrivateKey) {
     throw new PaymentError({
       code: "validation",
       provider: WECHAT_PROVIDER_NAME,
       message: "WeChat Pay privateKey is required.",
     });
   }
-  if (!config.wechatpayPublicKey?.trim()) {
+  const rawPrimaryPublicKey = trimString(config.wechatpayPublicKey);
+  if (!rawPrimaryPublicKey) {
     throw new PaymentError({
       code: "validation",
       provider: WECHAT_PROVIDER_NAME,
       message: "WeChat Pay wechatpayPublicKey is required.",
     });
   }
-  const apiV3Key = config.apiV3Key ?? "";
+  if (typeof config.apiV3Key !== "string") {
+    throw new PaymentError({
+      code: "validation",
+      provider: WECHAT_PROVIDER_NAME,
+      message: "WeChat Pay apiV3Key must be a 32-byte string.",
+    });
+  }
+  const appId: string = rawAppId;
+  const mchId: string = rawMchId;
+  const mchSerialNo: string = rawMchSerialNo;
+  const privateKey: string = rawPrivateKey;
+  const primaryPublicKey: string = rawPrimaryPublicKey;
+  const apiV3Key: string = config.apiV3Key;
   if (utf8ToBytes(apiV3Key).length !== 32) {
     throw new PaymentError({
       code: "validation",
@@ -154,27 +182,32 @@ export function createWechatPayProvider(config: WechatPayProviderConfig): Paymen
     });
   }
 
-  const appId = config.appId.trim();
-  const mchId = config.mchId.trim();
-  const mchSerialNo = config.mchSerialNo.trim();
-  const privateKey = config.privateKey.trim();
-  const primaryPublicKey = config.wechatpayPublicKey.trim();
-  const primaryPublicKeyId = config.wechatpayPublicKeyId?.trim();
+  const primaryPublicKeyId = trimString(config.wechatpayPublicKeyId);
+  const defaultNotifyUrl = trimString(config.defaultNotifyUrl);
   // Store rotated keys in a Map to eliminate prototype-chain lookup vulnerabilities.
   const additionalKeys = new Map<string, string>();
   if (config.additionalPublicKeys) {
     for (const [k, v] of Object.entries(config.additionalPublicKeys)) {
-      if (k.trim() && typeof v === "string" && v.trim()) {
-        additionalKeys.set(k.trim(), v.trim());
+      const trimmedKey = k.trim();
+      const trimmedVal = trimString(v);
+      if (trimmedKey && trimmedVal) {
+        additionalKeys.set(trimmedKey, trimmedVal);
       }
     }
   }
 
   const requireResponseSignature = Boolean(config.requireResponseSignature);
-  const webhookToleranceSeconds =
-    config.webhookToleranceSeconds ?? DEFAULT_WEBHOOK_TOLERANCE_SECONDS;
-  const baseUrl = (config.baseUrl ?? DEFAULT_API_BASE).replace(/\/+$/, "");
-  const timeoutMs = config.timeoutMs ?? 15_000;
+  const webhookToleranceSeconds = validateWebhookToleranceSeconds(
+    config.webhookToleranceSeconds,
+    WECHAT_PROVIDER_NAME,
+    DEFAULT_WEBHOOK_TOLERANCE_SECONDS,
+  );
+  const maxWebhookBodyBytes = validateMaxBodyBytes(
+    config.maxWebhookBodyBytes,
+    WECHAT_PROVIDER_NAME,
+  );
+  const baseUrl = normalizeBaseUrl(config.baseUrl, DEFAULT_API_BASE, WECHAT_PROVIDER_NAME);
+  const timeoutMs = validateTimeoutMs(config.timeoutMs, WECHAT_PROVIDER_NAME);
   const fetchImpl = config.fetch;
   const nowFn = config.now ?? (() => Date.now());
   const nonceFn = config.nonce ?? (() => globalThis.crypto.randomUUID().replace(/-/g, ""));
@@ -283,8 +316,8 @@ export function createWechatPayProvider(config: WechatPayProviderConfig): Paymen
   }
 
   async function queryOrderInternal(input: GetOrderInput): Promise<PaymentOrder> {
-    const transactionId = input.providerOrderId?.trim();
-    const outTradeNo = input.orderId?.trim();
+    const transactionId = trimString(input.providerOrderId);
+    const outTradeNo = trimString(input.orderId);
     if (!transactionId && !outTradeNo) {
       throw new PaymentError({
         code: "validation",
@@ -317,7 +350,7 @@ export function createWechatPayProvider(config: WechatPayProviderConfig): Paymen
       status,
       money: {
         amount: total,
-        currency: asString(amountObj.currency)?.toUpperCase() ?? "CNY",
+        currency: normalizeCurrency(asString(amountObj.currency) ?? "CNY", WECHAT_PROVIDER_NAME),
       },
       // WeChat transaction query does not include cumulative refunded totals; use getRefund().
       refundedAmount: undefined,
@@ -328,434 +361,472 @@ export function createWechatPayProvider(config: WechatPayProviderConfig): Paymen
     };
   }
 
-  return {
-    name: WECHAT_PROVIDER_NAME,
-    capabilities: WECHATPAY_CAPABILITIES,
+  return attachProviderMaxWebhookBodyBytes(
+    {
+      name: WECHAT_PROVIDER_NAME,
+      capabilities: WECHATPAY_CAPABILITIES,
 
-    async createCheckout(input: CreateCheckoutInput): Promise<CheckoutSession> {
-      const mode = input.mode ?? "qrcode";
-      assertCheckoutModeSupported(WECHAT_PROVIDER_NAME, WECHATPAY_CAPABILITIES, mode);
+      async createCheckout(input: CreateCheckoutInput): Promise<CheckoutSession> {
+        const mode = input.mode ?? "qrcode";
+        assertCheckoutModeSupported(WECHAT_PROVIDER_NAME, WECHATPAY_CAPABILITIES, mode);
 
-      const paymentType = input.paymentType ?? "one_time";
-      if (paymentType === "subscription") {
-        assertCapability(WECHAT_PROVIDER_NAME, WECHATPAY_CAPABILITIES.subscription, "subscription");
-      } else {
-        assertCapability(
-          WECHAT_PROVIDER_NAME,
-          WECHATPAY_CAPABILITIES.oneTimePayment,
-          "oneTimePayment",
-        );
-      }
+        const paymentType = validatePaymentType(input.paymentType, WECHAT_PROVIDER_NAME);
+        if (paymentType === "subscription") {
+          assertCapability(
+            WECHAT_PROVIDER_NAME,
+            WECHATPAY_CAPABILITIES.subscription,
+            "subscription",
+          );
+        } else {
+          assertCapability(
+            WECHAT_PROVIDER_NAME,
+            WECHATPAY_CAPABILITIES.oneTimePayment,
+            "oneTimePayment",
+          );
+        }
 
-      if (!input.money) {
-        throw new PaymentError({
-          code: "validation",
-          provider: WECHAT_PROVIDER_NAME,
-          message: "money { amount, currency } is required to create a WeChat Pay checkout.",
-        });
-      }
-
-      const amount = assertMinorUnitAmount(input.money.amount, { provider: WECHAT_PROVIDER_NAME });
-      const currency = normalizeCurrency(input.money.currency, WECHAT_PROVIDER_NAME);
-      if (currency !== "CNY") {
-        throw new PaymentError({
-          code: "validation",
-          provider: WECHAT_PROVIDER_NAME,
-          message: `WeChat Pay domestic APIv3 expects currency "CNY" (received "${currency}").`,
-        });
-      }
-
-      if (!input.orderId?.trim()) {
-        throw new PaymentError({
-          code: "validation",
-          provider: WECHAT_PROVIDER_NAME,
-          message: "orderId is required to create a WeChat Pay checkout.",
-        });
-      }
-      if (!input.subject?.trim()) {
-        throw new PaymentError({
-          code: "validation",
-          provider: WECHAT_PROVIDER_NAME,
-          message: "subject is required to create a WeChat Pay checkout.",
-        });
-      }
-
-      const notifyUrl = input.notifyUrl?.trim() || config.defaultNotifyUrl?.trim();
-      if (!notifyUrl) {
-        throw new PaymentError({
-          code: "validation",
-          provider: WECHAT_PROVIDER_NAME,
-          message:
-            "notifyUrl (or config.defaultNotifyUrl) is required for WeChat Pay APIv3 transactions.",
-        });
-      }
-
-      const orderId = input.orderId.trim();
-      const description = input.subject.trim();
-      const attach = encodeWechatAttachMetadata(input.metadata);
-      let timeExpireRfc3339: string | undefined;
-      let expiresAtIso: string | undefined;
-      if (input.expiresAt) {
-        const expDate =
-          input.expiresAt instanceof Date ? input.expiresAt : new Date(input.expiresAt);
-        if (Number.isNaN(expDate.getTime())) {
+        if (!input.money) {
           throw new PaymentError({
             code: "validation",
             provider: WECHAT_PROVIDER_NAME,
-            message: "Invalid expiresAt timestamp.",
-          });
-        }
-        // WeChat Pay APIv3 requires RFC 3339 WITHOUT fractional seconds (e.g. +08:00).
-        timeExpireRfc3339 = formatRfc3339CstTimestamp(expDate, WECHAT_PROVIDER_NAME);
-        expiresAtIso = expDate.toISOString();
-      }
-
-      const baseBody: Record<string, unknown> = {
-        appid: appId,
-        mchid: mchId,
-        description,
-        out_trade_no: orderId,
-        ...(timeExpireRfc3339 ? { time_expire: timeExpireRfc3339 } : {}),
-        ...(attach ? { attach } : {}),
-        notify_url: notifyUrl,
-        amount: {
-          total: amount,
-          currency: "CNY",
-        },
-      };
-
-      if (mode === "qrcode") {
-        const data = await requestWechat({
-          method: "POST",
-          path: "/v3/pay/transactions/native",
-          operation: "write",
-          body: baseBody,
-        });
-
-        const codeUrl = asString(data.code_url);
-        if (!codeUrl) {
-          throw new PaymentError({
-            code: "provider_error",
-            provider: WECHAT_PROVIDER_NAME,
-            message: "WeChat Pay Native response did not include code_url.",
-            raw: data,
+            message: "money { amount, currency } is required to create a WeChat Pay checkout.",
           });
         }
 
-        // WeChat does not assign `transaction_id` until payment settlement;
-        // leave `providerOrderId` undefined and query pending orders by `orderId`.
-        return {
+        const { amount, currency } = normalizeMoney(input.money, {
           provider: WECHAT_PROVIDER_NAME,
-          orderId,
-          mode: "qrcode",
-          qrCodeUrl: codeUrl,
-          expiresAt: expiresAtIso,
-          raw: data,
+        });
+        if (currency !== "CNY") {
+          throw new PaymentError({
+            code: "validation",
+            provider: WECHAT_PROVIDER_NAME,
+            message: `WeChat Pay domestic APIv3 expects currency "CNY" (received "${currency}").`,
+          });
+        }
+
+        const orderId = trimString(input.orderId);
+        if (!orderId) {
+          throw new PaymentError({
+            code: "validation",
+            provider: WECHAT_PROVIDER_NAME,
+            message: "orderId is required to create a WeChat Pay checkout.",
+          });
+        }
+        const description = trimString(input.subject);
+        if (!description) {
+          throw new PaymentError({
+            code: "validation",
+            provider: WECHAT_PROVIDER_NAME,
+            message: "subject is required to create a WeChat Pay checkout.",
+          });
+        }
+
+        const notifyUrl = trimString(input.notifyUrl) ?? defaultNotifyUrl;
+        if (!notifyUrl) {
+          throw new PaymentError({
+            code: "validation",
+            provider: WECHAT_PROVIDER_NAME,
+            message:
+              "notifyUrl (or config.defaultNotifyUrl) is required for WeChat Pay APIv3 transactions.",
+          });
+        }
+
+        const validatedMetadata = normalizeMetadata(input.metadata, WECHAT_PROVIDER_NAME);
+        const attach = encodeWechatAttachMetadata(validatedMetadata);
+        let timeExpireRfc3339: string | undefined;
+        let expiresAtIso: string | undefined;
+        if (input.expiresAt !== undefined) {
+          const expDate =
+            input.expiresAt instanceof Date ? input.expiresAt : new Date(input.expiresAt);
+          if (Number.isNaN(expDate.getTime())) {
+            throw new PaymentError({
+              code: "validation",
+              provider: WECHAT_PROVIDER_NAME,
+              message: "Invalid expiresAt timestamp.",
+            });
+          }
+          // WeChat Pay APIv3 requires RFC 3339 WITHOUT fractional seconds (e.g. +08:00).
+          timeExpireRfc3339 = formatRfc3339CstTimestamp(expDate, WECHAT_PROVIDER_NAME);
+          expiresAtIso = expDate.toISOString();
+        }
+
+        const baseBody: Record<string, unknown> = {
+          appid: appId,
+          mchid: mchId,
+          description,
+          out_trade_no: orderId,
+          ...(timeExpireRfc3339 ? { time_expire: timeExpireRfc3339 } : {}),
+          ...(attach ? { attach } : {}),
+          notify_url: notifyUrl,
+          amount: {
+            total: amount,
+            currency: "CNY",
+          },
         };
-      }
 
-      if (mode === "jsapi") {
-        const openid = input.payerOpenId?.trim();
-        if (!openid) {
+        if (mode === "qrcode") {
+          const data = await requestWechat({
+            method: "POST",
+            path: "/v3/pay/transactions/native",
+            operation: "write",
+            body: baseBody,
+          });
+
+          const codeUrl = asString(data.code_url);
+          if (!codeUrl) {
+            throw new PaymentError({
+              code: "provider_error",
+              provider: WECHAT_PROVIDER_NAME,
+              message: "WeChat Pay Native response did not include code_url.",
+              raw: data,
+            });
+          }
+
+          // WeChat does not assign `transaction_id` until payment settlement;
+          // leave `providerOrderId` undefined and query pending orders by `orderId`.
+          return {
+            provider: WECHAT_PROVIDER_NAME,
+            orderId,
+            mode: "qrcode",
+            qrCodeUrl: codeUrl,
+            expiresAt: expiresAtIso,
+            raw: data,
+          };
+        }
+
+        if (mode === "jsapi") {
+          const openid = trimString(input.payerOpenId);
+          if (!openid) {
+            throw new PaymentError({
+              code: "validation",
+              provider: WECHAT_PROVIDER_NAME,
+              message: "payerOpenId is required for WeChat Pay JSAPI / Mini Program checkout.",
+            });
+          }
+
+          const data = await requestWechat({
+            method: "POST",
+            path: "/v3/pay/transactions/jsapi",
+            operation: "write",
+            body: {
+              ...baseBody,
+              payer: { openid },
+            },
+          });
+
+          const prepayId = asString(data.prepay_id);
+          if (!prepayId) {
+            throw new PaymentError({
+              code: "provider_error",
+              provider: WECHAT_PROVIDER_NAME,
+              message: "WeChat Pay JSAPI response did not include prepay_id.",
+              raw: data,
+            });
+          }
+
+          const timeStamp = String(Math.floor(nowFn() / 1000));
+          const nonceStr = nonceFn();
+          const pkg = `prepay_id=${prepayId}`;
+          const paySignMessage = `${appId}\n${timeStamp}\n${nonceStr}\n${pkg}\n`;
+          const paySign = await rsaSignSha256(privateKey, paySignMessage, WECHAT_PROVIDER_NAME);
+
+          // `prepay_id` is NOT a `transaction_id` and cannot be passed to `/transactions/id/{id}`;
+          // expose it inside `clientParams.package` and `raw`, while keeping `providerOrderId` undefined.
+          return {
+            provider: WECHAT_PROVIDER_NAME,
+            orderId,
+            mode: "jsapi",
+            clientParams: {
+              appId,
+              timeStamp,
+              nonceStr,
+              package: pkg,
+              signType: "RSA",
+              paySign,
+            },
+            expiresAt: expiresAtIso,
+            raw: data,
+          };
+        }
+
+        // mode === "h5"
+        const clientIp = trimString(input.clientIp);
+        if (!clientIp) {
           throw new PaymentError({
             code: "validation",
             provider: WECHAT_PROVIDER_NAME,
-            message: "payerOpenId is required for WeChat Pay JSAPI / Mini Program checkout.",
+            message:
+              "clientIp is required for WeChat Pay H5 checkout (scene_info.payer_client_ip).",
           });
         }
 
         const data = await requestWechat({
           method: "POST",
-          path: "/v3/pay/transactions/jsapi",
+          path: "/v3/pay/transactions/h5",
           operation: "write",
           body: {
             ...baseBody,
-            payer: { openid },
+            scene_info: {
+              payer_client_ip: clientIp,
+              h5_info: {
+                type: "Wap",
+              },
+            },
           },
         });
 
-        const prepayId = asString(data.prepay_id);
-        if (!prepayId) {
+        const h5Url = asString(data.h5_url);
+        if (!h5Url) {
           throw new PaymentError({
             code: "provider_error",
             provider: WECHAT_PROVIDER_NAME,
-            message: "WeChat Pay JSAPI response did not include prepay_id.",
+            message: "WeChat Pay H5 response did not include h5_url.",
             raw: data,
           });
         }
 
-        const timeStamp = String(Math.floor(nowFn() / 1000));
-        const nonceStr = nonceFn();
-        const pkg = `prepay_id=${prepayId}`;
-        const paySignMessage = `${appId}\n${timeStamp}\n${nonceStr}\n${pkg}\n`;
-        const paySign = await rsaSignSha256(privateKey, paySignMessage, WECHAT_PROVIDER_NAME);
+        const trimmedSuccessUrl = trimString(input.successUrl);
+        const checkoutUrl = trimmedSuccessUrl
+          ? `${h5Url}${h5Url.includes("?") ? "&" : "?"}redirect_url=${encodeURIComponent(trimmedSuccessUrl)}`
+          : h5Url;
 
-        // `prepay_id` is NOT a `transaction_id` and cannot be passed to `/transactions/id/{id}`;
-        // expose it inside `clientParams.package` and `raw`, while keeping `providerOrderId` undefined.
         return {
           provider: WECHAT_PROVIDER_NAME,
           orderId,
-          mode: "jsapi",
-          clientParams: {
-            appId,
-            timeStamp,
-            nonceStr,
-            package: pkg,
-            signType: "RSA",
-            paySign,
-          },
+          mode: "h5",
+          checkoutUrl,
           expiresAt: expiresAtIso,
           raw: data,
         };
-      }
+      },
 
-      // mode === "h5"
-      const clientIp = input.clientIp?.trim();
-      if (!clientIp) {
-        throw new PaymentError({
-          code: "validation",
-          provider: WECHAT_PROVIDER_NAME,
-          message: "clientIp is required for WeChat Pay H5 checkout (scene_info.payer_client_ip).",
+      async getOrder(input: GetOrderInput): Promise<PaymentOrder> {
+        return queryOrderInternal(input);
+      },
+
+      async closeOrder(input: CloseOrderInput): Promise<CloseOrderResult> {
+        assertCapability(WECHAT_PROVIDER_NAME, WECHATPAY_CAPABILITIES.closeOrder, "closeOrder");
+        const outTradeNo = trimString(input.orderId);
+        if (!outTradeNo) {
+          throw new PaymentError({
+            code: "validation",
+            provider: WECHAT_PROVIDER_NAME,
+            message: "orderId (out_trade_no) is required for WeChat Pay closeOrder().",
+          });
+        }
+
+        const data = await requestWechat({
+          method: "POST",
+          path: `/v3/pay/transactions/out-trade-no/${encodeURIComponent(outTradeNo)}/close`,
+          operation: "write",
+          body: { mchid: mchId },
         });
-      }
 
-      const data = await requestWechat({
-        method: "POST",
-        path: "/v3/pay/transactions/h5",
-        operation: "write",
-        body: {
-          ...baseBody,
-          scene_info: {
-            payer_client_ip: clientIp,
-            h5_info: {
-              type: "Wap",
+        return {
+          provider: WECHAT_PROVIDER_NAME,
+          orderId: outTradeNo,
+          providerOrderId: trimString(input.providerOrderId),
+          closed: true,
+          raw: data,
+        };
+      },
+
+      async refund(input: RefundInput): Promise<RefundResult> {
+        assertCapability(WECHAT_PROVIDER_NAME, WECHATPAY_CAPABILITIES.refund, "refund");
+        const refundId = trimString(input.refundId);
+        if (!refundId) {
+          throw new PaymentError({
+            code: "validation",
+            provider: WECHAT_PROVIDER_NAME,
+            message: "refundId (out_refund_no) is required for idempotent WeChat Pay refunds.",
+          });
+        }
+
+        const { amount: refundAmount, currency } = normalizeMoney(input.money, {
+          provider: WECHAT_PROVIDER_NAME,
+        });
+        if (currency !== "CNY") {
+          throw new PaymentError({
+            code: "validation",
+            provider: WECHAT_PROVIDER_NAME,
+            message: `WeChat Pay refund expects currency "CNY" (received "${currency}").`,
+          });
+        }
+
+        const transactionId = trimString(input.providerOrderId);
+        const outTradeNo = trimString(input.orderId);
+        if (!transactionId && !outTradeNo) {
+          throw new PaymentError({
+            code: "validation",
+            provider: WECHAT_PROVIDER_NAME,
+            message:
+              "Either orderId (out_trade_no) or providerOrderId (transaction_id) is required for WeChat Pay refund().",
+          });
+        }
+
+        let totalAmount: number;
+        if (input.totalOrderAmount !== undefined) {
+          totalAmount = assertMinorUnitAmount(input.totalOrderAmount, {
+            fieldName: "totalOrderAmount",
+            provider: WECHAT_PROVIDER_NAME,
+          });
+        } else {
+          const existingOrder = await queryOrderInternal({
+            orderId: outTradeNo,
+            providerOrderId: transactionId,
+          });
+          totalAmount = assertMinorUnitAmount(existingOrder.money.amount, {
+            fieldName: "order.money.amount",
+            provider: WECHAT_PROVIDER_NAME,
+          });
+        }
+
+        if (refundAmount > totalAmount) {
+          throw new PaymentError({
+            code: "validation",
+            provider: WECHAT_PROVIDER_NAME,
+            message: `Refund amount (${refundAmount}) cannot exceed total order amount (${totalAmount}).`,
+          });
+        }
+
+        const reason = trimString(input.reason);
+        const notifyUrl = trimString(input.notifyUrl) ?? defaultNotifyUrl;
+        normalizeMetadata(input.metadata, WECHAT_PROVIDER_NAME);
+
+        const data = await requestWechat({
+          method: "POST",
+          path: "/v3/refund/domestic/refunds",
+          operation: "write",
+          body: {
+            // WeChat Pay APIv3 requires transaction_id OR out_trade_no (mutually exclusive).
+            ...(transactionId ? { transaction_id: transactionId } : { out_trade_no: outTradeNo }),
+            out_refund_no: refundId,
+            ...(reason ? { reason } : {}),
+            ...(notifyUrl ? { notify_url: notifyUrl } : {}),
+            amount: {
+              refund: refundAmount,
+              total: totalAmount,
+              currency: "CNY",
             },
           },
-        },
-      });
+        });
 
-      const h5Url = asString(data.h5_url);
-      if (!h5Url) {
-        throw new PaymentError({
-          code: "provider_error",
+        const providerRefundId = asString(data.refund_id);
+        if (!providerRefundId) {
+          throw new PaymentError({
+            code: "provider_error",
+            provider: WECHAT_PROVIDER_NAME,
+            message: "WeChat Pay refund response did not include refund_id.",
+            raw: data,
+          });
+        }
+
+        const amountObj = isRecord(data.amount) ? data.amount : {};
+        return {
           provider: WECHAT_PROVIDER_NAME,
-          message: "WeChat Pay H5 response did not include h5_url.",
-          raw: data,
-        });
-      }
-
-      const trimmedSuccessUrl = input.successUrl?.trim();
-      const checkoutUrl = trimmedSuccessUrl
-        ? `${h5Url}${h5Url.includes("?") ? "&" : "?"}redirect_url=${encodeURIComponent(trimmedSuccessUrl)}`
-        : h5Url;
-
-      return {
-        provider: WECHAT_PROVIDER_NAME,
-        orderId,
-        mode: "h5",
-        checkoutUrl,
-        expiresAt: expiresAtIso,
-        raw: data,
-      };
-    },
-
-    async getOrder(input: GetOrderInput): Promise<PaymentOrder> {
-      return queryOrderInternal(input);
-    },
-
-    async closeOrder(input: CloseOrderInput): Promise<CloseOrderResult> {
-      assertCapability(WECHAT_PROVIDER_NAME, WECHATPAY_CAPABILITIES.closeOrder, "closeOrder");
-      const outTradeNo = input.orderId?.trim();
-      if (!outTradeNo) {
-        throw new PaymentError({
-          code: "validation",
-          provider: WECHAT_PROVIDER_NAME,
-          message: "orderId (out_trade_no) is required for WeChat Pay closeOrder().",
-        });
-      }
-
-      const data = await requestWechat({
-        method: "POST",
-        path: `/v3/pay/transactions/out-trade-no/${encodeURIComponent(outTradeNo)}/close`,
-        operation: "write",
-        body: { mchid: mchId },
-      });
-
-      return {
-        provider: WECHAT_PROVIDER_NAME,
-        orderId: outTradeNo,
-        providerOrderId: input.providerOrderId,
-        closed: true,
-        raw: data,
-      };
-    },
-
-    async refund(input: RefundInput): Promise<RefundResult> {
-      assertCapability(WECHAT_PROVIDER_NAME, WECHATPAY_CAPABILITIES.refund, "refund");
-      if (!input.refundId?.trim()) {
-        throw new PaymentError({
-          code: "validation",
-          provider: WECHAT_PROVIDER_NAME,
-          message: "refundId (out_refund_no) is required for idempotent WeChat Pay refunds.",
-        });
-      }
-
-      const refundAmount = assertMinorUnitAmount(input.money.amount, {
-        provider: WECHAT_PROVIDER_NAME,
-      });
-      const currency = normalizeCurrency(input.money.currency, WECHAT_PROVIDER_NAME);
-      if (currency !== "CNY") {
-        throw new PaymentError({
-          code: "validation",
-          provider: WECHAT_PROVIDER_NAME,
-          message: `WeChat Pay refund expects currency "CNY" (received "${currency}").`,
-        });
-      }
-
-      const transactionId = input.providerOrderId?.trim();
-      const outTradeNo = input.orderId?.trim();
-      if (!transactionId && !outTradeNo) {
-        throw new PaymentError({
-          code: "validation",
-          provider: WECHAT_PROVIDER_NAME,
-          message:
-            "Either orderId (out_trade_no) or providerOrderId (transaction_id) is required for WeChat Pay refund().",
-        });
-      }
-
-      let totalAmount: number;
-      if (input.totalOrderAmount !== undefined) {
-        totalAmount = assertMinorUnitAmount(input.totalOrderAmount, {
-          fieldName: "totalOrderAmount",
-          provider: WECHAT_PROVIDER_NAME,
-        });
-      } else {
-        const existingOrder = await queryOrderInternal({
-          orderId: outTradeNo,
-          providerOrderId: transactionId,
-        });
-        totalAmount = assertMinorUnitAmount(existingOrder.money.amount, {
-          fieldName: "order.money.amount",
-          provider: WECHAT_PROVIDER_NAME,
-        });
-      }
-
-      if (refundAmount > totalAmount) {
-        throw new PaymentError({
-          code: "validation",
-          provider: WECHAT_PROVIDER_NAME,
-          message: `Refund amount (${refundAmount}) cannot exceed total order amount (${totalAmount}).`,
-        });
-      }
-
-      const refundId = input.refundId.trim();
-      const notifyUrl = input.notifyUrl?.trim() || config.defaultNotifyUrl?.trim();
-
-      const data = await requestWechat({
-        method: "POST",
-        path: "/v3/refund/domestic/refunds",
-        operation: "write",
-        body: {
-          // WeChat Pay APIv3 requires transaction_id OR out_trade_no (mutually exclusive).
-          ...(transactionId ? { transaction_id: transactionId } : { out_trade_no: outTradeNo }),
-          out_refund_no: refundId,
-          ...(input.reason ? { reason: input.reason } : {}),
-          ...(notifyUrl ? { notify_url: notifyUrl } : {}),
-          amount: {
-            refund: refundAmount,
-            total: totalAmount,
-            currency: "CNY",
+          refundId: asString(data.out_refund_no) ?? refundId,
+          providerRefundId,
+          orderId: asString(data.out_trade_no) ?? outTradeNo,
+          providerOrderId: asString(data.transaction_id) ?? transactionId,
+          status: mapWechatRefundStatus(asString(data.status)),
+          money: {
+            amount: asNumber(amountObj.refund) ?? refundAmount,
+            currency: normalizeCurrency(
+              asString(amountObj.currency) ?? "CNY",
+              WECHAT_PROVIDER_NAME,
+            ),
           },
-        },
-      });
+          raw: data,
+        };
+      },
 
-      const amountObj = isRecord(data.amount) ? data.amount : {};
-      return {
-        provider: WECHAT_PROVIDER_NAME,
-        refundId: asString(data.out_refund_no) ?? refundId,
-        providerRefundId: asString(data.refund_id) ?? "",
-        orderId: asString(data.out_trade_no) ?? outTradeNo,
-        providerOrderId: asString(data.transaction_id) ?? transactionId,
-        status: mapWechatRefundStatus(asString(data.status)),
-        money: {
-          amount: asNumber(amountObj.refund) ?? refundAmount,
-          currency: asString(amountObj.currency)?.toUpperCase() ?? "CNY",
-        },
-        raw: data,
-      };
-    },
+      async getRefund(input: GetRefundInput): Promise<RefundResult> {
+        assertCapability(WECHAT_PROVIDER_NAME, WECHATPAY_CAPABILITIES.refund, "refund");
+        const outRefundNo = trimString(input.refundId);
+        if (!outRefundNo) {
+          throw new PaymentError({
+            code: "validation",
+            provider: WECHAT_PROVIDER_NAME,
+            message: "refundId (out_refund_no) is required for WeChat Pay getRefund().",
+          });
+        }
 
-    async getRefund(input: GetRefundInput): Promise<RefundResult> {
-      assertCapability(WECHAT_PROVIDER_NAME, WECHATPAY_CAPABILITIES.refund, "refund");
-      const outRefundNo = input.refundId?.trim();
-      if (!outRefundNo) {
-        throw new PaymentError({
-          code: "validation",
-          provider: WECHAT_PROVIDER_NAME,
-          message: "refundId (out_refund_no) is required for WeChat Pay getRefund().",
+        const data = await requestWechat({
+          method: "GET",
+          path: `/v3/refund/domestic/refunds/${encodeURIComponent(outRefundNo)}`,
+          operation: "read",
         });
-      }
 
-      const data = await requestWechat({
-        method: "GET",
-        path: `/v3/refund/domestic/refunds/${encodeURIComponent(outRefundNo)}`,
-        operation: "read",
-      });
+        const providerRefundId = asString(data.refund_id);
+        if (!providerRefundId) {
+          throw new PaymentError({
+            code: "provider_error",
+            provider: WECHAT_PROVIDER_NAME,
+            message: "WeChat Pay getRefund response did not include refund_id.",
+            raw: data,
+          });
+        }
 
-      const amountObj = isRecord(data.amount) ? data.amount : {};
-      return {
-        provider: WECHAT_PROVIDER_NAME,
-        refundId: asString(data.out_refund_no) ?? outRefundNo,
-        providerRefundId: asString(data.refund_id) ?? "",
-        orderId: asString(data.out_trade_no) ?? input.orderId,
-        providerOrderId: asString(data.transaction_id) ?? input.providerOrderId,
-        status: mapWechatRefundStatus(asString(data.status)),
-        money: {
-          amount: asNumber(amountObj.refund) ?? 0,
-          currency: asString(amountObj.currency)?.toUpperCase() ?? "CNY",
-        },
-        raw: data,
-      };
+        const amountObj = isRecord(data.amount) ? data.amount : {};
+        return {
+          provider: WECHAT_PROVIDER_NAME,
+          refundId: asString(data.out_refund_no) ?? outRefundNo,
+          providerRefundId,
+          orderId: asString(data.out_trade_no) ?? trimString(input.orderId),
+          providerOrderId: asString(data.transaction_id) ?? trimString(input.providerOrderId),
+          status: mapWechatRefundStatus(asString(data.status)),
+          money: {
+            amount: asNumber(amountObj.refund) ?? 0,
+            currency: normalizeCurrency(
+              asString(amountObj.currency) ?? "CNY",
+              WECHAT_PROVIDER_NAME,
+            ),
+          },
+          raw: data,
+        };
+      },
+
+      async getSubscription(_input: GetSubscriptionInput): Promise<Subscription> {
+        assertCapability(WECHAT_PROVIDER_NAME, WECHATPAY_CAPABILITIES.subscription, "subscription");
+        throw new PaymentError({
+          code: "unsupported",
+          provider: WECHAT_PROVIDER_NAME,
+          message: "Unsupported.",
+        });
+      },
+
+      async cancelSubscription(_input: CancelSubscriptionInput): Promise<Subscription> {
+        assertCapability(WECHAT_PROVIDER_NAME, WECHATPAY_CAPABILITIES.subscription, "subscription");
+        throw new PaymentError({
+          code: "unsupported",
+          provider: WECHAT_PROVIDER_NAME,
+          message: "Unsupported.",
+        });
+      },
+
+      async createPortalSession(_input: CreatePortalSessionInput): Promise<PortalSession> {
+        assertCapability(
+          WECHAT_PROVIDER_NAME,
+          WECHATPAY_CAPABILITIES.customerPortal,
+          "customerPortal",
+        );
+        throw new PaymentError({
+          code: "unsupported",
+          provider: WECHAT_PROVIDER_NAME,
+          message: "Unsupported.",
+        });
+      },
+
+      async verifyAndParseWebhook(input: WebhookInput): Promise<NormalizedWebhookEvent> {
+        return verifyAndParseWechatWebhook(input, {
+          ...verifierOptions,
+          appId,
+          mchId,
+          apiV3Key,
+          maxWebhookBodyBytes,
+        });
+      },
     },
-
-    async getSubscription(_input: GetSubscriptionInput): Promise<Subscription> {
-      assertCapability(WECHAT_PROVIDER_NAME, WECHATPAY_CAPABILITIES.subscription, "subscription");
-      throw new PaymentError({
-        code: "unsupported",
-        provider: WECHAT_PROVIDER_NAME,
-        message: "Unsupported.",
-      });
-    },
-
-    async cancelSubscription(_input: CancelSubscriptionInput): Promise<Subscription> {
-      assertCapability(WECHAT_PROVIDER_NAME, WECHATPAY_CAPABILITIES.subscription, "subscription");
-      throw new PaymentError({
-        code: "unsupported",
-        provider: WECHAT_PROVIDER_NAME,
-        message: "Unsupported.",
-      });
-    },
-
-    async createPortalSession(_input: CreatePortalSessionInput): Promise<PortalSession> {
-      assertCapability(
-        WECHAT_PROVIDER_NAME,
-        WECHATPAY_CAPABILITIES.customerPortal,
-        "customerPortal",
-      );
-      throw new PaymentError({
-        code: "unsupported",
-        provider: WECHAT_PROVIDER_NAME,
-        message: "Unsupported.",
-      });
-    },
-
-    async verifyAndParseWebhook(input: WebhookInput): Promise<NormalizedWebhookEvent> {
-      return verifyAndParseWechatWebhook(input, {
-        ...verifierOptions,
-        appId,
-        mchId,
-        apiV3Key,
-      });
-    },
-  };
+    maxWebhookBodyBytes,
+  );
 }

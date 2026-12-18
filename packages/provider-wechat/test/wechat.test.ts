@@ -785,4 +785,505 @@ PQvNrbw+IJlaIIu70+1fwUKhpWVxydsFjAEXIfdXQSo=
       providerCode: "ORDERPAID",
     });
   });
+
+  it("validates config, checkout/refund/getRefund/closeOrder inputs, error mappings, and refund/unsupported webhook branches", async () => {
+    const platformKeys = await generateRsa2048PemPair();
+
+    // Config validation
+    for (const badCfg of [
+      { appId: "" },
+      { mchId: "" },
+      { mchSerialNo: "" },
+      { privateKey: "" },
+      { wechatpayPublicKey: "" },
+      { timeoutMs: 0 },
+      { webhookToleranceSeconds: -1 },
+    ]) {
+      expect(() =>
+        createWechatPayProvider({
+          appId: APP_ID,
+          mchId: MCH_ID,
+          mchSerialNo: MCH_SERIAL,
+          privateKey: GO_MCH_PRIVATE_KEY_PEM,
+          apiV3Key: API_V3_KEY,
+          wechatpayPublicKey: platformKeys.publicKeyPem,
+          ...badCfg,
+        }),
+      ).toThrowError(expect.objectContaining({ code: "validation", provider: "wechat" }));
+    }
+
+    const fetchMock = vi.fn(async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.includes("/transactions/out-trade-no/ord_sign_err")) {
+        return signedWechatResponse(
+          { code: "SIGN_ERROR", message: "bad sign" },
+          platformKeys.privateKeyPem,
+          PUB_KEY_ID,
+          401,
+        );
+      }
+      if (url.includes("/transactions/out-trade-no/ord_rate_limit")) {
+        return signedWechatResponse(
+          { code: "FREQUENCY_LIMITED", message: "too fast" },
+          platformKeys.privateKeyPem,
+          PUB_KEY_ID,
+          429,
+        );
+      }
+      if (url.includes("/transactions/out-trade-no/ord_payerror")) {
+        return signedWechatResponse(
+          {
+            out_trade_no: "ord_payerror",
+            transaction_id: "420000_err",
+            trade_state: "PAYERROR",
+            amount: { total: 500, currency: "CNY" },
+          },
+          platformKeys.privateKeyPem,
+        );
+      }
+      if (url.includes("/transactions/out-trade-no/ord_not_json")) {
+        return new Response("<html>502</html>", { status: 502 });
+      }
+      if (url.includes("/transactions/native")) {
+        return signedWechatResponse({}, platformKeys.privateKeyPem);
+      }
+      throw new Error(`Unexpected WeChat URL: ${url}`);
+    });
+
+    const wx = createWechatPayProvider({
+      appId: APP_ID,
+      mchId: MCH_ID,
+      mchSerialNo: MCH_SERIAL,
+      privateKey: GO_MCH_PRIVATE_KEY_PEM,
+      apiV3Key: API_V3_KEY,
+      wechatpayPublicKey: platformKeys.publicKeyPem,
+      wechatpayPublicKeyId: PUB_KEY_ID,
+      defaultNotifyUrl: `${LOCAL_BASE}/webhooks/wechat`,
+      baseUrl: LOCAL_BASE,
+      fetch: fetchMock,
+      now: () => FIXED_NOW_MS,
+      nonce: () => FIXED_NONCE,
+    });
+
+    // cancelSubscription is unsupported
+    await expect(wx.cancelSubscription({ subscriptionId: "sub_1" })).rejects.toMatchObject({
+      code: "unsupported",
+      provider: "wechat",
+    });
+
+    // Validation edges across checkout, closeOrder, refund, getRefund, getOrder
+    await expect(wx.createCheckout({ orderId: "o1", subject: "S" })).rejects.toMatchObject({
+      code: "validation",
+    });
+    await expect(
+      wx.createCheckout({ orderId: "o1", money: { amount: 100, currency: "USD" }, subject: "S" }),
+    ).rejects.toMatchObject({ code: "validation" });
+    await expect(
+      wx.createCheckout({ orderId: " ", money: { amount: 100, currency: "CNY" }, subject: "S" }),
+    ).rejects.toMatchObject({ code: "validation" });
+    await expect(
+      wx.createCheckout({ orderId: "o1", money: { amount: 100, currency: "CNY" }, subject: " " }),
+    ).rejects.toMatchObject({ code: "validation" });
+    await expect(
+      wx.createCheckout({
+        orderId: "o1",
+        money: { amount: 100, currency: "CNY" },
+        subject: "S",
+        mode: "jsapi",
+      }),
+    ).rejects.toMatchObject({ code: "validation" });
+    await expect(
+      wx.createCheckout({
+        orderId: "o1",
+        money: { amount: 100, currency: "CNY" },
+        subject: "S",
+        mode: "h5",
+      }),
+    ).rejects.toMatchObject({ code: "validation" });
+    await expect(
+      wx.createCheckout({
+        orderId: "o1",
+        money: { amount: 100, currency: "CNY" },
+        subject: "S",
+        expiresAt: "not-a-date",
+      }),
+    ).rejects.toMatchObject({ code: "validation" });
+    await expect(
+      wx.createCheckout({
+        orderId: "ord_missing_code_url",
+        money: { amount: 100, currency: "CNY" },
+        subject: "S",
+        mode: "qrcode",
+      }),
+    ).rejects.toMatchObject({ code: "provider_error" });
+
+    await expect(wx.getOrder({})).rejects.toMatchObject({ code: "validation" });
+    await expect(wx.closeOrder({})).rejects.toMatchObject({ code: "validation" });
+    await expect(wx.getRefund({})).rejects.toMatchObject({ code: "validation" });
+
+    // refund() with missing money throws PaymentError("validation"), not TypeError
+    await expect(
+      wx.refund({
+        refundId: "ref_no_money",
+        orderId: "o1",
+        money: undefined as unknown as { amount: number; currency: string },
+      }),
+    ).rejects.toMatchObject({ code: "validation", provider: "wechat" });
+    await expect(
+      wx.refund({ refundId: " ", orderId: "o1", money: { amount: 100, currency: "CNY" } }),
+    ).rejects.toMatchObject({ code: "validation" });
+    await expect(
+      wx.refund({ refundId: "r1", orderId: "o1", money: { amount: 100, currency: "USD" } }),
+    ).rejects.toMatchObject({ code: "validation" });
+    await expect(
+      wx.refund({ refundId: "r1", money: { amount: 100, currency: "CNY" } }),
+    ).rejects.toMatchObject({ code: "validation" });
+    await expect(
+      wx.refund({
+        refundId: "r1",
+        orderId: "o1",
+        money: { amount: 200, currency: "CNY" },
+        totalOrderAmount: 100,
+      }),
+    ).rejects.toMatchObject({ code: "validation" });
+
+    // Error code mapping + PAYERROR + non-JSON
+    await expect(wx.getOrder({ orderId: "ord_sign_err" })).rejects.toMatchObject({
+      code: "signature_invalid",
+    });
+    await expect(wx.getOrder({ orderId: "ord_rate_limit" })).rejects.toMatchObject({
+      code: "rate_limited",
+    });
+    const payErrOrder = await wx.getOrder({ orderId: "ord_payerror" });
+    expect(payErrOrder.status).toBe("failed");
+    await expect(wx.getOrder({ orderId: "ord_not_json" })).rejects.toMatchObject({
+      code: "provider_error",
+      statusCode: 502,
+    });
+
+    // Helper to encrypt + sign WeChat webhook envelopes
+    const encoder = new TextEncoder();
+    const aesKey = await globalThis.crypto.subtle.importKey(
+      "raw",
+      encoder.encode(API_V3_KEY),
+      { name: "AES-GCM" },
+      false,
+      ["encrypt"],
+    );
+    async function sendEncryptedWebhook(
+      eventType: string,
+      decryptedPayload: Record<string, unknown>,
+      overrideHeaders?: Record<string, string>,
+    ) {
+      const nonce = "123456789012";
+      const aad = "refund";
+      const cipherBuf = await globalThis.crypto.subtle.encrypt(
+        {
+          name: "AES-GCM",
+          iv: encoder.encode(nonce),
+          additionalData: encoder.encode(aad),
+          tagLength: 128,
+        },
+        aesKey,
+        encoder.encode(JSON.stringify(decryptedPayload)),
+      );
+      const rawBody = JSON.stringify({
+        id: `evt_${eventType}`,
+        create_time: "2026-12-18T10:00:00+08:00",
+        event_type: eventType,
+        resource: {
+          algorithm: "AEAD_AES_256_GCM",
+          ciphertext: bytesToBase64(new Uint8Array(cipherBuf)),
+          nonce,
+          associated_data: aad,
+        },
+      });
+      const ts = String(Math.floor(FIXED_NOW_MS / 1000));
+      const hdrNonce = "wx-hook-nonce";
+      const sig = await rsaSignSha256(
+        platformKeys.privateKeyPem,
+        `${ts}\n${hdrNonce}\n${rawBody}\n`,
+      );
+      return wx.verifyAndParseWebhook({
+        headers: {
+          "wechatpay-timestamp": ts,
+          "wechatpay-nonce": hdrNonce,
+          "wechatpay-signature": sig,
+          "wechatpay-serial": PUB_KEY_ID,
+          ...overrideHeaders,
+        },
+        rawBody,
+      });
+    }
+
+    // REFUND.ABNORMAL & REFUND.CLOSED -> refund.failed
+    const abnormalEvt = await sendEncryptedWebhook("REFUND.ABNORMAL", {
+      mchid: MCH_ID,
+      out_trade_no: "ord_ref_1",
+      transaction_id: "420000_1",
+      out_refund_no: "ref_abn_1",
+      refund_id: "503000_1",
+      refund_status: "ABNORMAL",
+      amount: { refund: 300, total: 500, currency: "CNY" },
+    });
+    expect(abnormalEvt.type).toBe("refund.failed");
+    expect(abnormalEvt.refundId).toBe("ref_abn_1");
+    expect(abnormalEvt.amount).toBe(300);
+
+    // REFUND.SUCCESS with mismatched refund_status -> validation
+    await expect(
+      sendEncryptedWebhook("REFUND.SUCCESS", {
+        mchid: MCH_ID,
+        out_trade_no: "ord_ref_2",
+        out_refund_no: "ref_bad_status",
+        refund_status: "ABNORMAL",
+      }),
+    ).rejects.toMatchObject({ code: "validation" });
+
+    // Unknown event_type -> unsupported
+    await expect(sendEncryptedWebhook("COUPON.SEND", { mchid: MCH_ID })).rejects.toMatchObject({
+      code: "unsupported",
+    });
+
+    // Mismatched appid -> validation
+    await expect(
+      sendEncryptedWebhook("TRANSACTION.SUCCESS", {
+        mchid: MCH_ID,
+        appid: "wx_wrong_app",
+        trade_state: "SUCCESS",
+      }),
+    ).rejects.toMatchObject({ code: "validation" });
+
+    // Missing appid on TRANSACTION.SUCCESS -> validation
+    await expect(
+      sendEncryptedWebhook("TRANSACTION.SUCCESS", {
+        mchid: MCH_ID,
+        trade_state: "SUCCESS",
+      }),
+    ).rejects.toMatchObject({ code: "validation" });
+
+    // Missing required signature headers / malformed timestamp / invalid signature
+    await expect(wx.verifyAndParseWebhook({ headers: {}, rawBody: "{}" })).rejects.toMatchObject({
+      code: "signature_invalid",
+    });
+    await expect(
+      sendEncryptedWebhook("REFUND.CLOSED", { mchid: MCH_ID }, { "wechatpay-timestamp": "abc" }),
+    ).rejects.toMatchObject({ code: "signature_invalid" });
+    await expect(
+      sendEncryptedWebhook("REFUND.CLOSED", { mchid: MCH_ID }, { "wechatpay-signature": "AAAA" }),
+    ).rejects.toMatchObject({ code: "signature_invalid" });
+  });
+
+  it("guards non-string apiV3Key, validates paymentType/maxWebhookBodyBytes, trims Wechatpay-Serial and refund reason, and omits currency when webhook amount is absent", async () => {
+    const platformKeys = await generateRsa2048PemPair();
+
+    expect(() =>
+      createWechatPayProvider({
+        mchId: MCH_ID,
+        appId: APP_ID,
+        mchSerialNo: MCH_SERIAL,
+        privateKey: GO_MCH_PRIVATE_KEY_PEM,
+        apiV3Key: 12345 as unknown as string,
+        wechatpayPublicKey: platformKeys.publicKeyPem,
+        wechatpayPublicKeyId: PUB_KEY_ID,
+      }),
+    ).toThrowError(expect.objectContaining({ code: "validation", provider: "wechat" }));
+
+    expect(() =>
+      createWechatPayProvider({
+        mchId: MCH_ID,
+        appId: APP_ID,
+        mchSerialNo: MCH_SERIAL,
+        privateKey: GO_MCH_PRIVATE_KEY_PEM,
+        apiV3Key: API_V3_KEY,
+        wechatpayPublicKey: platformKeys.publicKeyPem,
+        wechatpayPublicKeyId: PUB_KEY_ID,
+        maxWebhookBodyBytes: -1,
+      }),
+    ).toThrowError(expect.objectContaining({ code: "validation", provider: "wechat" }));
+
+    let capturedRefundBody: Record<string, unknown> | undefined;
+    const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/v3/refund/domestic/refunds")) {
+        capturedRefundBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        return signedWechatResponse(
+          {
+            refund_id: "503000_trim",
+            out_refund_no: "ref_trim_wx",
+            out_trade_no: "ord_trim_wx",
+            transaction_id: "420000_trim",
+            status: "SUCCESS",
+            amount: { refund: 200, total: 500, currency: "cny" },
+          },
+          platformKeys.privateKeyPem,
+        );
+      }
+      throw new Error(`Unexpected WeChat URL: ${url}`);
+    });
+
+    const wx = createWechatPayProvider({
+      mchId: MCH_ID,
+      appId: APP_ID,
+      mchSerialNo: MCH_SERIAL,
+      privateKey: GO_MCH_PRIVATE_KEY_PEM,
+      apiV3Key: API_V3_KEY,
+      wechatpayPublicKey: platformKeys.publicKeyPem,
+      wechatpayPublicKeyId: PUB_KEY_ID,
+      baseUrl: LOCAL_BASE,
+      fetch: fetchMock,
+      now: () => FIXED_NOW_MS,
+      nonce: () => FIXED_NONCE,
+    });
+
+    await expect(
+      wx.createCheckout({
+        orderId: "ord_bad_pt",
+        money: { amount: 100, currency: "CNY" },
+        subject: "S",
+        paymentType: "recurring" as unknown as "one_time",
+      }),
+    ).rejects.toMatchObject({ code: "validation", provider: "wechat" });
+
+    // Whitespace-only reason omitted and lowercase currency normalized
+    const refRes = await wx.refund({
+      refundId: "ref_trim_wx",
+      orderId: "ord_trim_wx",
+      money: { amount: 200, currency: "CNY" },
+      totalOrderAmount: 500,
+      reason: "   ",
+    });
+    expect(refRes.money.currency).toBe("CNY");
+    expect(capturedRefundBody?.reason).toBeUndefined();
+
+    // Padded Wechatpay-Serial matches key AND missing amount leaves currency undefined
+    const encoder = new TextEncoder();
+    const aesKey = await globalThis.crypto.subtle.importKey(
+      "raw",
+      encoder.encode(API_V3_KEY),
+      { name: "AES-GCM" },
+      false,
+      ["encrypt"],
+    );
+    const nonce = "123456789012";
+    const aad = "refund";
+    const cipherBuf = await globalThis.crypto.subtle.encrypt(
+      {
+        name: "AES-GCM",
+        iv: encoder.encode(nonce),
+        additionalData: encoder.encode(aad),
+        tagLength: 128,
+      },
+      aesKey,
+      encoder.encode(
+        JSON.stringify({
+          mchid: MCH_ID,
+          out_trade_no: "ord_no_amt",
+          out_refund_no: "ref_no_amt",
+          refund_id: "503000_no_amt",
+          refund_status: "CLOSED",
+          amount: { currency: "CNY" },
+        }),
+      ),
+    );
+    const rawBody = JSON.stringify({
+      id: "evt_wx_no_amt",
+      create_time: "2026-12-18T10:00:00+08:00",
+      event_type: "REFUND.CLOSED",
+      resource: {
+        algorithm: "AEAD_AES_256_GCM",
+        ciphertext: bytesToBase64(new Uint8Array(cipherBuf)),
+        nonce,
+        associated_data: aad,
+      },
+    });
+    const ts = String(Math.floor(FIXED_NOW_MS / 1000));
+    const hdrNonce = "wx-pad-nonce";
+    const sig = await rsaSignSha256(platformKeys.privateKeyPem, `${ts}\n${hdrNonce}\n${rawBody}\n`);
+    const evt = await wx.verifyAndParseWebhook({
+      headers: {
+        "wechatpay-timestamp": ts,
+        "wechatpay-nonce": hdrNonce,
+        "wechatpay-signature": sig,
+        "wechatpay-serial": `  ${PUB_KEY_ID}  `,
+      },
+      rawBody,
+    });
+    expect(evt.type).toBe("refund.failed");
+    expect(evt.amount).toBeUndefined();
+    expect(evt.currency).toBeUndefined();
+
+    // Provider-level maxWebhookBodyBytes
+    const smallWx = createWechatPayProvider({
+      mchId: MCH_ID,
+      appId: APP_ID,
+      mchSerialNo: MCH_SERIAL,
+      privateKey: GO_MCH_PRIVATE_KEY_PEM,
+      apiV3Key: API_V3_KEY,
+      wechatpayPublicKey: platformKeys.publicKeyPem,
+      wechatpayPublicKeyId: PUB_KEY_ID,
+      maxWebhookBodyBytes: 64,
+    });
+    await expect(
+      smallWx.verifyAndParseWebhook({
+        headers: {
+          "wechatpay-timestamp": ts,
+          "wechatpay-nonce": hdrNonce,
+          "wechatpay-signature": sig,
+          "wechatpay-serial": PUB_KEY_ID,
+        },
+        rawBody,
+      }),
+    ).rejects.toMatchObject({ code: "validation", statusCode: 413, provider: "wechat" });
+
+    // Invalid baseUrl & runtime metadata validation
+    expect(() =>
+      createWechatPayProvider({
+        mchId: MCH_ID,
+        appId: APP_ID,
+        mchSerialNo: MCH_SERIAL,
+        privateKey: GO_MCH_PRIVATE_KEY_PEM,
+        apiV3Key: API_V3_KEY,
+        wechatpayPublicKey: platformKeys.publicKeyPem,
+        baseUrl: "   ",
+      }),
+    ).toThrowError(expect.objectContaining({ code: "validation", provider: "wechat" }));
+    await expect(
+      wx.createCheckout({
+        orderId: "ord_bad_meta",
+        money: { amount: 100, currency: "CNY" },
+        subject: "S",
+        notifyUrl: "https://notify.test/wx",
+        metadata: "bad" as unknown as Record<string, string>,
+      }),
+    ).rejects.toMatchObject({ code: "validation", provider: "wechat" });
+
+    // Upstream refund / getRefund missing refund_id throws provider_error
+    const wxNoRefundId = createWechatPayProvider({
+      mchId: MCH_ID,
+      appId: APP_ID,
+      mchSerialNo: MCH_SERIAL,
+      privateKey: GO_MCH_PRIVATE_KEY_PEM,
+      apiV3Key: API_V3_KEY,
+      wechatpayPublicKey: platformKeys.publicKeyPem,
+      baseUrl: LOCAL_BASE,
+      fetch: async () =>
+        new Response(JSON.stringify({ out_refund_no: "ref_no_id", status: "SUCCESS" }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+    });
+    await expect(
+      wxNoRefundId.refund({
+        refundId: "ref_no_id",
+        orderId: "ord_1",
+        money: { amount: 100, currency: "CNY" },
+        totalOrderAmount: 100,
+      }),
+    ).rejects.toMatchObject({ code: "provider_error", provider: "wechat" });
+    await expect(wxNoRefundId.getRefund({ refundId: "ref_no_id" })).rejects.toMatchObject({
+      code: "provider_error",
+      provider: "wechat",
+    });
+  });
 });

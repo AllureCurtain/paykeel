@@ -30,11 +30,19 @@ import {
 import {
   asNumber,
   asString,
+  attachProviderMaxWebhookBodyBytes,
   isRecord,
   type JsonRecord,
+  normalizeBaseUrl,
+  normalizeMetadata,
   stringOrId,
   toIsoTimestamp,
   toStringRecord,
+  trimString,
+  validateBillingInterval,
+  validateMaxBodyBytes,
+  validatePaymentType,
+  validateTimeoutMs,
 } from "@paykeel/core/internal";
 import {
   assertCreemMode,
@@ -69,21 +77,27 @@ export interface CreemProviderConfig {
   mode?: CreemMode;
   /** Custom API base URL override. */
   baseUrl?: string;
+  /** Maximum allowed raw webhook payload size in bytes (`0` disables limit). Defaults to `1048576` (1 MiB). */
+  maxWebhookBodyBytes?: number;
   /** Request timeout in milliseconds. Defaults to `15000`. */
   timeoutMs?: number;
   /** Optional custom `fetch` implementation for testing or instrumentation. */
   fetch?: FetchLike;
+  /** Optional clock returning Unix epoch milliseconds (used as fallback when webhook timestamps are absent). */
+  now?: () => number;
 }
 
 export function createCreemProvider(config: CreemProviderConfig): PaymentProvider {
-  if (!config.apiKey?.trim()) {
+  const rawApiKey = trimString(config.apiKey);
+  if (!rawApiKey) {
     throw new PaymentError({
       code: "validation",
       provider: CREEM_PROVIDER_NAME,
       message: "Creem apiKey is required.",
     });
   }
-  if (!config.webhookSecret?.trim()) {
+  const rawWebhookSecret = trimString(config.webhookSecret);
+  if (!rawWebhookSecret) {
     throw new PaymentError({
       code: "validation",
       provider: CREEM_PROVIDER_NAME,
@@ -91,14 +105,19 @@ export function createCreemProvider(config: CreemProviderConfig): PaymentProvide
     });
   }
 
-  const apiKey = config.apiKey.trim();
-  const webhookSecret = config.webhookSecret.trim();
+  const apiKey: string = rawApiKey;
+  const webhookSecret: string = rawWebhookSecret;
+
   const expectedMode = resolveCreemMode(apiKey, config.mode);
-  const baseUrl = (
-    config.baseUrl ?? (expectedMode === "live" ? LIVE_API_BASE : TEST_API_BASE)
-  ).replace(/\/+$/, "");
-  const timeoutMs = config.timeoutMs ?? 15_000;
+  const baseUrl = normalizeBaseUrl(
+    config.baseUrl,
+    expectedMode === "live" ? LIVE_API_BASE : TEST_API_BASE,
+    CREEM_PROVIDER_NAME,
+  );
+  const maxWebhookBodyBytes = validateMaxBodyBytes(config.maxWebhookBodyBytes, CREEM_PROVIDER_NAME);
+  const timeoutMs = validateTimeoutMs(config.timeoutMs, CREEM_PROVIDER_NAME);
   const fetchImpl = config.fetch;
+  const nowFn = config.now ?? (() => Date.now());
 
   async function requestCreem(options: {
     method: "GET" | "POST" | "DELETE";
@@ -170,316 +189,359 @@ export function createCreemProvider(config: CreemProviderConfig): PaymentProvide
     return parsed;
   }
 
-  return {
-    name: CREEM_PROVIDER_NAME,
-    capabilities: CREEM_CAPABILITIES,
+  return attachProviderMaxWebhookBodyBytes(
+    {
+      name: CREEM_PROVIDER_NAME,
+      capabilities: CREEM_CAPABILITIES,
 
-    async createCheckout(input: CreateCheckoutInput): Promise<CheckoutSession> {
-      const mode = input.mode ?? "redirect";
-      assertCheckoutModeSupported(CREEM_PROVIDER_NAME, CREEM_CAPABILITIES, mode);
+      async createCheckout(input: CreateCheckoutInput): Promise<CheckoutSession> {
+        const mode = input.mode ?? "redirect";
+        assertCheckoutModeSupported(CREEM_PROVIDER_NAME, CREEM_CAPABILITIES, mode);
 
-      const paymentType = input.paymentType ?? "one_time";
-      if (paymentType === "subscription") {
-        assertCapability(CREEM_PROVIDER_NAME, CREEM_CAPABILITIES.subscription, "subscription");
-      } else {
-        assertCapability(CREEM_PROVIDER_NAME, CREEM_CAPABILITIES.oneTimePayment, "oneTimePayment");
-      }
+        const paymentType = validatePaymentType(input.paymentType, CREEM_PROVIDER_NAME);
+        validateBillingInterval(input.interval, CREEM_PROVIDER_NAME);
+        if (paymentType === "subscription") {
+          assertCapability(CREEM_PROVIDER_NAME, CREEM_CAPABILITIES.subscription, "subscription");
+        } else {
+          assertCapability(
+            CREEM_PROVIDER_NAME,
+            CREEM_CAPABILITIES.oneTimePayment,
+            "oneTimePayment",
+          );
+        }
 
-      // Creem checkouts are catalog-priced by `productId`; if callers still pass `money`,
-      // validate it strictly to preserve the integer minor-unit invariant.
-      if (input.money !== undefined) {
-        normalizeMoney(input.money, { provider: CREEM_PROVIDER_NAME });
-      }
+        // Creem checkouts are catalog-priced by `productId`; if callers still pass `money`,
+        // validate it strictly to preserve the integer minor-unit invariant.
+        if (input.money !== undefined) {
+          normalizeMoney(input.money, { provider: CREEM_PROVIDER_NAME });
+        }
 
-      if (!input.orderId?.trim()) {
-        throw new PaymentError({
-          code: "validation",
-          provider: CREEM_PROVIDER_NAME,
-          message: "orderId is required to create a Creem checkout session.",
+        const orderId = trimString(input.orderId);
+        if (!orderId) {
+          throw new PaymentError({
+            code: "validation",
+            provider: CREEM_PROVIDER_NAME,
+            message: "orderId is required to create a Creem checkout session.",
+          });
+        }
+        const productId = trimString(input.productId);
+        if (!productId) {
+          throw new PaymentError({
+            code: "validation",
+            provider: CREEM_PROVIDER_NAME,
+            message: "productId is required for catalog-driven Creem checkouts.",
+          });
+        }
+
+        const validatedMetadata = normalizeMetadata(input.metadata, CREEM_PROVIDER_NAME);
+        const metadata: Record<string, string> = {
+          ...validatedMetadata,
+          order_id: orderId,
+        };
+
+        const body: Record<string, unknown> = {
+          product_id: productId,
+          request_id: orderId,
+          units: 1,
+          metadata,
+        };
+
+        const successUrl = trimString(input.successUrl);
+        const customerId = trimString(input.customerId);
+        const customerEmail = trimString(input.customerEmail);
+
+        if (successUrl) {
+          body.success_url = successUrl;
+        }
+        if (customerId) {
+          body.customer = { id: customerId };
+        } else if (customerEmail) {
+          body.customer = { email: customerEmail };
+        }
+
+        const data = await requestCreem({
+          method: "POST",
+          path: "/v1/checkouts",
+          operation: "write",
+          body,
+          idempotencyKey: `paykeel:checkout:${orderId}`,
         });
-      }
-      if (!input.productId?.trim()) {
-        throw new PaymentError({
-          code: "validation",
+
+        const checkoutId = asString(data.id);
+        const checkoutUrl = asString(data.checkout_url);
+        if (!checkoutId || !checkoutUrl) {
+          throw new PaymentError({
+            code: "provider_error",
+            provider: CREEM_PROVIDER_NAME,
+            message: "Creem checkout response did not include id or checkout_url.",
+            raw: data,
+          });
+        }
+
+        return {
           provider: CREEM_PROVIDER_NAME,
-          message: "productId is required for catalog-driven Creem checkouts.",
-        });
-      }
-
-      const orderId = input.orderId.trim();
-      const metadata: Record<string, string> = {
-        ...input.metadata,
-        order_id: orderId,
-      };
-
-      const body: Record<string, unknown> = {
-        product_id: input.productId.trim(),
-        request_id: orderId,
-        units: 1,
-        metadata,
-      };
-
-      if (input.successUrl) {
-        body.success_url = input.successUrl;
-      }
-      if (input.customerId) {
-        body.customer = { id: input.customerId };
-      } else if (input.customerEmail) {
-        body.customer = { email: input.customerEmail };
-      }
-
-      const data = await requestCreem({
-        method: "POST",
-        path: "/v1/checkouts",
-        operation: "write",
-        body,
-        idempotencyKey: `paykeel:checkout:${orderId}`,
-      });
-
-      const checkoutUrl = asString(data.checkout_url);
-      if (!checkoutUrl) {
-        throw new PaymentError({
-          code: "provider_error",
-          provider: CREEM_PROVIDER_NAME,
-          message: "Creem checkout response did not include checkout_url.",
+          orderId,
+          providerOrderId: checkoutId,
+          mode,
+          checkoutUrl,
+          expiresAt: toIsoTimestamp(data.expires_at),
           raw: data,
-        });
-      }
+        };
+      },
 
-      return {
-        provider: CREEM_PROVIDER_NAME,
-        orderId,
-        providerOrderId: asString(data.id) ?? "",
-        mode,
-        checkoutUrl,
-        expiresAt: toIsoTimestamp(data.expires_at),
-        raw: data,
-      };
-    },
+      async getOrder(input: GetOrderInput): Promise<PaymentOrder> {
+        const id = trimString(input.providerOrderId);
+        if (!id) {
+          throw new PaymentError({
+            code: "validation",
+            provider: CREEM_PROVIDER_NAME,
+            message:
+              "providerOrderId (checkout_id ch_... or transaction_id tran_...) is required for Creem getOrder().",
+          });
+        }
+        const fallbackOrderId = trimString(input.orderId);
 
-    async getOrder(input: GetOrderInput): Promise<PaymentOrder> {
-      const id = input.providerOrderId?.trim();
-      if (!id) {
-        throw new PaymentError({
-          code: "validation",
-          provider: CREEM_PROVIDER_NAME,
-          message:
-            "providerOrderId (checkout_id ch_... or transaction_id tran_...) is required for Creem getOrder().",
-        });
-      }
+        if (id.startsWith("tran_")) {
+          const data = await requestCreem({
+            method: "GET",
+            path: `/v1/transactions?transaction_id=${encodeURIComponent(id)}`,
+            operation: "read",
+          });
 
-      if (id.startsWith("tran_")) {
+          const amount = asNumber(data.amount_paid) ?? asNumber(data.amount) ?? 0;
+          const explicitRefunded = asNumber(data.refunded_amount);
+          const rawStatus = asString(data.status);
+
+          let status: OrderStatus = "pending";
+          if (rawStatus === "refunded") {
+            status = "refunded";
+          } else if (rawStatus === "partialRefund" || rawStatus === "partially_refunded") {
+            status = "partially_refunded";
+          } else if (rawStatus === "paid" || rawStatus === "completed") {
+            if (explicitRefunded !== undefined && explicitRefunded > 0) {
+              status = amount > 0 && explicitRefunded >= amount ? "refunded" : "partially_refunded";
+            } else {
+              status = "succeeded";
+            }
+          } else if (rawStatus === "failed" || rawStatus === "uncollectible") {
+            status = "failed";
+          } else if (rawStatus === "void" || rawStatus === "canceled" || rawStatus === "expired") {
+            status = "closed";
+          }
+
+          const refundedAmount = explicitRefunded ?? (status === "refunded" ? amount : 0);
+          const isSettled =
+            status === "succeeded" || status === "refunded" || status === "partially_refunded";
+          const metadata = toStringRecord(data.metadata);
+
+          return {
+            provider: CREEM_PROVIDER_NAME,
+            orderId:
+              metadata.order_id ??
+              metadata.orderId ??
+              fallbackOrderId ??
+              stringOrId(data.order) ??
+              id,
+            providerOrderId: asString(data.id) ?? id,
+            status,
+            money: {
+              amount,
+              currency: normalizeCurrency(asString(data.currency) ?? "USD", CREEM_PROVIDER_NAME),
+            },
+            refundedAmount,
+            paidAt: isSettled ? toIsoTimestamp(data.created_at) : undefined,
+            customerId: stringOrId(data.customer),
+            subscriptionId: stringOrId(data.subscription),
+            metadata,
+            raw: data,
+          };
+        }
+
         const data = await requestCreem({
           method: "GET",
-          path: `/v1/transactions?transaction_id=${encodeURIComponent(id)}`,
+          path: `/v1/checkouts?checkout_id=${encodeURIComponent(id)}`,
           operation: "read",
         });
 
-        const amount = asNumber(data.amount_paid) ?? asNumber(data.amount) ?? 0;
-        const explicitRefunded = asNumber(data.refunded_amount);
         const rawStatus = asString(data.status);
-
         let status: OrderStatus = "pending";
-        if (rawStatus === "refunded") {
-          status = "refunded";
-        } else if (rawStatus === "partialRefund" || rawStatus === "partially_refunded") {
-          status = "partially_refunded";
-        } else if (rawStatus === "paid" || rawStatus === "completed") {
-          if (explicitRefunded !== undefined && explicitRefunded > 0) {
-            status = amount > 0 && explicitRefunded >= amount ? "refunded" : "partially_refunded";
-          } else {
-            status = "succeeded";
-          }
-        } else if (rawStatus === "failed" || rawStatus === "uncollectible") {
-          status = "failed";
-        } else if (rawStatus === "void" || rawStatus === "canceled" || rawStatus === "expired") {
+        if (rawStatus === "completed") {
+          status = "succeeded";
+        } else if (rawStatus === "expired" || rawStatus === "canceled") {
           status = "closed";
         }
 
-        const refundedAmount = explicitRefunded ?? (status === "refunded" ? amount : 0);
-        const isSettled =
-          status === "succeeded" || status === "refunded" || status === "partially_refunded";
+        const orderObj = isRecord(data.order) ? data.order : {};
+        const productObj = isRecord(data.product) ? data.product : undefined;
+        const units = asNumber(data.units) ?? 1;
+        const productPrice = asNumber(productObj?.price);
         const metadata = toStringRecord(data.metadata);
+        // Note: Creem's GET /v1/checkouts omits `order` (and returns `product` as an ID string)
+        // while `status === "pending"`, so amount/currency default until the order is completed.
+        const amount =
+          asNumber(orderObj.amount) ??
+          asNumber(data.amount) ??
+          (productPrice !== undefined ? productPrice * units : 0);
+        const currency = normalizeCurrency(
+          asString(orderObj.currency) ??
+            asString(data.currency) ??
+            asString(productObj?.currency) ??
+            "USD",
+          CREEM_PROVIDER_NAME,
+        );
 
         return {
           provider: CREEM_PROVIDER_NAME,
           orderId:
-            input.orderId ?? metadata.order_id ?? metadata.orderId ?? stringOrId(data.order) ?? id,
+            asString(data.request_id) ??
+            metadata.order_id ??
+            metadata.orderId ??
+            fallbackOrderId ??
+            id,
           providerOrderId: asString(data.id) ?? id,
           status,
-          money: {
-            amount,
-            currency: normalizeCurrency(asString(data.currency) ?? "USD", CREEM_PROVIDER_NAME),
-          },
-          refundedAmount,
-          paidAt: isSettled ? toIsoTimestamp(data.created_at) : undefined,
+          money: { amount, currency },
+          paidAt:
+            status === "succeeded"
+              ? toIsoTimestamp(orderObj.updated_at ?? data.updated_at)
+              : undefined,
           customerId: stringOrId(data.customer),
           subscriptionId: stringOrId(data.subscription),
           metadata,
           raw: data,
         };
-      }
+      },
 
-      const data = await requestCreem({
-        method: "GET",
-        path: `/v1/checkouts?checkout_id=${encodeURIComponent(id)}`,
-        operation: "read",
-      });
-
-      const rawStatus = asString(data.status);
-      let status: OrderStatus = "pending";
-      if (rawStatus === "completed") {
-        status = "succeeded";
-      } else if (rawStatus === "expired" || rawStatus === "canceled") {
-        status = "closed";
-      }
-
-      const orderObj = isRecord(data.order) ? data.order : {};
-      const productObj = isRecord(data.product) ? data.product : undefined;
-      const units = asNumber(data.units) ?? 1;
-      const productPrice = asNumber(productObj?.price);
-      const metadata = toStringRecord(data.metadata);
-      // Note: Creem's GET /v1/checkouts omits `order` (and returns `product` as an ID string)
-      // while `status === "pending"`, so amount/currency default until the order is completed.
-      const amount =
-        asNumber(orderObj.amount) ??
-        asNumber(data.amount) ??
-        (productPrice !== undefined ? productPrice * units : 0);
-      const currency = normalizeCurrency(
-        asString(orderObj.currency) ??
-          asString(data.currency) ??
-          asString(productObj?.currency) ??
-          "USD",
-        CREEM_PROVIDER_NAME,
-      );
-
-      return {
-        provider: CREEM_PROVIDER_NAME,
-        orderId:
-          asString(data.request_id) ?? metadata.order_id ?? metadata.orderId ?? input.orderId ?? id,
-        providerOrderId: asString(data.id) ?? id,
-        status,
-        money: { amount, currency },
-        paidAt:
-          status === "succeeded"
-            ? toIsoTimestamp(orderObj.updated_at ?? data.updated_at)
-            : undefined,
-        customerId: stringOrId(data.customer),
-        subscriptionId: stringOrId(data.subscription),
-        metadata,
-        raw: data,
-      };
-    },
-
-    async closeOrder(_input: CloseOrderInput): Promise<CloseOrderResult> {
-      assertCapability(CREEM_PROVIDER_NAME, CREEM_CAPABILITIES.closeOrder, "closeOrder");
-      throw new PaymentError({
-        code: "unsupported",
-        provider: CREEM_PROVIDER_NAME,
-        message: "Unsupported.",
-      });
-    },
-
-    async refund(_input: RefundInput): Promise<RefundResult> {
-      assertCapability(CREEM_PROVIDER_NAME, CREEM_CAPABILITIES.refund, "refund");
-      throw new PaymentError({
-        code: "unsupported",
-        provider: CREEM_PROVIDER_NAME,
-        message: "Unsupported.",
-      });
-    },
-
-    async getRefund(_input: GetRefundInput): Promise<RefundResult> {
-      assertCapability(CREEM_PROVIDER_NAME, CREEM_CAPABILITIES.refund, "refund");
-      throw new PaymentError({
-        code: "unsupported",
-        provider: CREEM_PROVIDER_NAME,
-        message: "Unsupported.",
-      });
-    },
-
-    async getSubscription(input: GetSubscriptionInput): Promise<Subscription> {
-      assertCapability(CREEM_PROVIDER_NAME, CREEM_CAPABILITIES.subscription, "subscription");
-      const subId = input.subscriptionId?.trim();
-      if (!subId) {
+      async closeOrder(_input: CloseOrderInput): Promise<CloseOrderResult> {
+        assertCapability(CREEM_PROVIDER_NAME, CREEM_CAPABILITIES.closeOrder, "closeOrder");
         throw new PaymentError({
-          code: "validation",
+          code: "unsupported",
           provider: CREEM_PROVIDER_NAME,
-          message: "subscriptionId is required for Creem getSubscription().",
+          message: "Unsupported.",
         });
-      }
+      },
 
-      const data = await requestCreem({
-        method: "GET",
-        path: `/v1/subscriptions?subscription_id=${encodeURIComponent(subId)}`,
-        operation: "read",
-      });
-      return normalizeCreemSubscription(data);
-    },
-
-    async cancelSubscription(input: CancelSubscriptionInput): Promise<Subscription> {
-      assertCapability(CREEM_PROVIDER_NAME, CREEM_CAPABILITIES.subscription, "subscription");
-      const subId = input.subscriptionId?.trim();
-      if (!subId) {
+      async refund(_input: RefundInput): Promise<RefundResult> {
+        assertCapability(CREEM_PROVIDER_NAME, CREEM_CAPABILITIES.refund, "refund");
         throw new PaymentError({
-          code: "validation",
+          code: "unsupported",
           provider: CREEM_PROVIDER_NAME,
-          message: "subscriptionId is required for Creem cancelSubscription().",
+          message: "Unsupported.",
         });
-      }
+      },
 
-      const data = await requestCreem({
-        method: "POST",
-        path: `/v1/subscriptions/${encodeURIComponent(subId)}/cancel`,
-        operation: "write",
-        body: {
-          mode: input.cancelAtPeriodEnd ? "scheduled" : "immediate",
-        },
-      });
-      return normalizeCreemSubscription(data);
-    },
-
-    async createPortalSession(input: CreatePortalSessionInput): Promise<PortalSession> {
-      assertCapability(CREEM_PROVIDER_NAME, CREEM_CAPABILITIES.customerPortal, "customerPortal");
-      if (!input.customerId?.trim()) {
+      async getRefund(_input: GetRefundInput): Promise<RefundResult> {
+        assertCapability(CREEM_PROVIDER_NAME, CREEM_CAPABILITIES.refund, "refund");
         throw new PaymentError({
-          code: "validation",
+          code: "unsupported",
           provider: CREEM_PROVIDER_NAME,
-          message: "customerId is required for Creem createPortalSession().",
+          message: "Unsupported.",
         });
-      }
+      },
 
-      const data = await requestCreem({
-        method: "POST",
-        path: "/v1/customers/billing",
-        operation: "write",
-        body: {
-          customer_id: input.customerId.trim(),
-        },
-      });
+      async getSubscription(input: GetSubscriptionInput): Promise<Subscription> {
+        assertCapability(CREEM_PROVIDER_NAME, CREEM_CAPABILITIES.subscription, "subscription");
+        const subId = trimString(input.subscriptionId);
+        if (!subId) {
+          throw new PaymentError({
+            code: "validation",
+            provider: CREEM_PROVIDER_NAME,
+            message: "subscriptionId is required for Creem getSubscription().",
+          });
+        }
 
-      const url = asString(data.customer_portal_link) ?? asString(data.url);
-      if (!url) {
-        throw new PaymentError({
-          code: "provider_error",
+        const data = await requestCreem({
+          method: "GET",
+          path: `/v1/subscriptions?subscription_id=${encodeURIComponent(subId)}`,
+          operation: "read",
+        });
+        if (!asString(data.id)) {
+          throw new PaymentError({
+            code: "provider_error",
+            provider: CREEM_PROVIDER_NAME,
+            message: "Creem getSubscription response did not include an id.",
+            raw: data,
+          });
+        }
+        return normalizeCreemSubscription(data);
+      },
+
+      async cancelSubscription(input: CancelSubscriptionInput): Promise<Subscription> {
+        assertCapability(CREEM_PROVIDER_NAME, CREEM_CAPABILITIES.subscription, "subscription");
+        const subId = trimString(input.subscriptionId);
+        if (!subId) {
+          throw new PaymentError({
+            code: "validation",
+            provider: CREEM_PROVIDER_NAME,
+            message: "subscriptionId is required for Creem cancelSubscription().",
+          });
+        }
+
+        const data = await requestCreem({
+          method: "POST",
+          path: `/v1/subscriptions/${encodeURIComponent(subId)}/cancel`,
+          operation: "write",
+          body: {
+            mode: input.cancelAtPeriodEnd ? "scheduled" : "immediate",
+          },
+        });
+        if (!asString(data.id)) {
+          throw new PaymentError({
+            code: "provider_error",
+            provider: CREEM_PROVIDER_NAME,
+            message: "Creem cancelSubscription response did not include an id.",
+            raw: data,
+          });
+        }
+        return normalizeCreemSubscription(data);
+      },
+
+      async createPortalSession(input: CreatePortalSessionInput): Promise<PortalSession> {
+        assertCapability(CREEM_PROVIDER_NAME, CREEM_CAPABILITIES.customerPortal, "customerPortal");
+        const customerId = trimString(input.customerId);
+        if (!customerId) {
+          throw new PaymentError({
+            code: "validation",
+            provider: CREEM_PROVIDER_NAME,
+            message: "customerId is required for Creem createPortalSession().",
+          });
+        }
+
+        const data = await requestCreem({
+          method: "POST",
+          path: "/v1/customers/billing",
+          operation: "write",
+          body: {
+            customer_id: customerId,
+          },
+        });
+
+        const url = asString(data.customer_portal_link) ?? asString(data.url);
+        if (!url) {
+          throw new PaymentError({
+            code: "provider_error",
+            provider: CREEM_PROVIDER_NAME,
+            message: "Creem customer portal response did not include customer_portal_link.",
+            raw: data,
+          });
+        }
+
+        return {
           provider: CREEM_PROVIDER_NAME,
-          message: "Creem customer portal response did not include customer_portal_link.",
+          url,
           raw: data,
+        };
+      },
+
+      async verifyAndParseWebhook(input: WebhookInput): Promise<NormalizedWebhookEvent> {
+        return verifyAndParseCreemWebhook(input, {
+          webhookSecret,
+          expectedMode,
+          maxWebhookBodyBytes,
+          nowFn,
         });
-      }
-
-      return {
-        provider: CREEM_PROVIDER_NAME,
-        url,
-        raw: data,
-      };
+      },
     },
-
-    async verifyAndParseWebhook(input: WebhookInput): Promise<NormalizedWebhookEvent> {
-      return verifyAndParseCreemWebhook(input, {
-        webhookSecret,
-        expectedMode,
-      });
-    },
-  };
+    maxWebhookBodyBytes,
+  );
 }

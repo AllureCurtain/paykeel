@@ -103,7 +103,7 @@ function resolveStripeWebhookEventType(
     case "customer.subscription.created":
     case "customer.subscription.updated": {
       const subStatus = asString(object.status);
-      if (subStatus === "canceled") return "subscription.canceled";
+      if (mapStripeSubscriptionStatus(subStatus) === "canceled") return "subscription.canceled";
       if (
         (subStatus === "active" || subStatus === "trialing") &&
         !object.cancel_at_period_end &&
@@ -121,6 +121,7 @@ function resolveStripeWebhookEventType(
 export interface VerifyStripeWebhookContext {
   webhookSecret: string;
   webhookToleranceSeconds: number;
+  maxWebhookBodyBytes?: number;
   expectedMode: StripeMode | undefined;
   nowFn: () => number;
 }
@@ -129,7 +130,10 @@ export async function verifyAndParseStripeWebhook(
   input: WebhookInput,
   ctx: VerifyStripeWebhookContext,
 ): Promise<NormalizedWebhookEvent> {
-  const { headers, rawBytes, rawText } = await extractRawWebhook(input, STRIPE_PROVIDER_NAME);
+  const { headers, rawBytes, rawText } = await extractRawWebhook(input, {
+    provider: STRIPE_PROVIDER_NAME,
+    maxBodyBytes: ctx.maxWebhookBodyBytes,
+  });
   const sigHeader = headers.get("stripe-signature");
   if (!sigHeader) {
     throw new PaymentError({
@@ -254,6 +258,7 @@ export async function verifyAndParseStripeWebhook(
   const resolvedSubscriptionId = isSubscriptionObject
     ? asString(object.id)
     : (stringOrId(object.subscription) ?? stringOrId(parentSubDetails?.subscription));
+  const mergedMetadata = { ...subDetailsMeta, ...metadata };
 
   return {
     eventId,
@@ -268,16 +273,18 @@ export async function verifyAndParseStripeWebhook(
       asString(object.client_reference_id),
     providerOrderId: isSubscriptionObject
       ? undefined
-      : (stringOrId(object.payment_intent) ?? asString(object.id)),
-    refundId: isRefundEvent ? metadata.refund_id : undefined,
+      : isRefundEvent
+        ? (stringOrId(object.payment_intent) ?? stringOrId(object.charge))
+        : (stringOrId(object.payment_intent) ?? asString(object.id)),
+    refundId: isRefundEvent ? (metadata.refund_id ?? metadata.refundId) : undefined,
     providerRefundId: isRefundEvent ? asString(object.id) : undefined,
     subscriptionId: resolvedSubscriptionId,
     customerId: stringOrId(object.customer),
     cancelAtPeriodEnd,
     currentPeriodEnd: isSubscriptionObject ? extractSubscriptionPeriodEnd(object) : undefined,
     amount,
-    currency: currencyRaw ? currencyRaw.toUpperCase() : undefined,
-    metadata: Object.keys(metadata).length > 0 ? metadata : subDetailsMeta,
+    currency: amount !== undefined && currencyRaw ? currencyRaw.toUpperCase() : undefined,
+    metadata: mergedMetadata,
     raw: event,
   };
 }

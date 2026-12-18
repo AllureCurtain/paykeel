@@ -6,10 +6,11 @@ import {
   type PaymentErrorCode,
   type WebhookEventType,
 } from "@paykeel/core";
-import { isRecord } from "@paykeel/core/internal";
+import { isRecord, utf8ToBytes } from "@paykeel/core/internal";
 
 export const ALIPAY_PROVIDER_NAME = "alipay";
 const CST_OFFSET_MS = 8 * 60 * 60 * 1000;
+const MAX_PASSBACK_BYTES = 512;
 
 /**
  * Formats a Unix epoch millisecond timestamp (or Date / ISO string) into China Standard Time
@@ -116,7 +117,16 @@ export function encodePassbackParams(
   if (!metadata) return undefined;
   const entries = Object.entries(metadata).filter(([k]) => k !== "alipay_target");
   if (entries.length === 0) return undefined;
-  return encodeURIComponent(JSON.stringify(Object.fromEntries(entries)));
+  const encoded = encodeURIComponent(JSON.stringify(Object.fromEntries(entries)));
+  const byteLen = utf8ToBytes(encoded).length;
+  if (byteLen > MAX_PASSBACK_BYTES) {
+    throw new PaymentError({
+      code: "validation",
+      provider: ALIPAY_PROVIDER_NAME,
+      message: `Alipay passback_params exceeds ${MAX_PASSBACK_BYTES}-byte encoded limit (${byteLen} bytes).`,
+    });
+  }
+  return encoded;
 }
 
 export function decodePassbackParams(raw: string | null | undefined): Record<string, string> {

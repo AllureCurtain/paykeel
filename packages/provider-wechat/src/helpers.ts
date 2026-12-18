@@ -117,14 +117,15 @@ export function resolveWechatVerificationPublicKey(
     "primaryPublicKey" | "primaryPublicKeyId" | "additionalKeys"
   >,
 ): string {
-  if (serial) {
-    const rotatedKey = options.additionalKeys.get(serial);
+  const trimmedSerial = serial?.trim() || undefined;
+  if (trimmedSerial) {
+    const rotatedKey = options.additionalKeys.get(trimmedSerial);
     if (rotatedKey !== undefined) {
       return rotatedKey;
     }
   }
   if (options.primaryPublicKeyId) {
-    if (!serial || serial !== options.primaryPublicKeyId) {
+    if (!trimmedSerial || trimmedSerial !== options.primaryPublicKeyId) {
       throw new PaymentError({
         code: "signature_invalid",
         provider: WECHAT_PROVIDER_NAME,

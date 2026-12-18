@@ -18,6 +18,7 @@ export interface VerifyAlipayWebhookContext {
   appId: string;
   sellerId?: string;
   alipayPublicKey: string;
+  maxWebhookBodyBytes?: number;
   nowFn: () => number;
 }
 
@@ -25,8 +26,15 @@ export async function verifyAndParseAlipayWebhook(
   input: WebhookInput,
   ctx: VerifyAlipayWebhookContext,
 ): Promise<NormalizedWebhookEvent> {
-  const { rawText } = await extractRawWebhook(input, ALIPAY_PROVIDER_NAME);
+  const { rawText } = await extractRawWebhook(input, {
+    provider: ALIPAY_PROVIDER_NAME,
+    maxBodyBytes: ctx.maxWebhookBodyBytes,
+  });
   const params = new URLSearchParams(rawText);
+  const param = (key: string): string | undefined => {
+    const value = params.get(key)?.trim();
+    return value && value.length > 0 ? value : undefined;
+  };
 
   const sign = params.get("sign");
   if (!sign) {
@@ -37,7 +45,7 @@ export async function verifyAndParseAlipayWebhook(
     });
   }
 
-  const signType = params.get("sign_type") ?? "RSA2";
+  const signType = param("sign_type") ?? "RSA2";
   if (signType !== "RSA2") {
     throw new PaymentError({
       code: "signature_invalid",
@@ -62,7 +70,7 @@ export async function verifyAndParseAlipayWebhook(
   }
 
   // Strictly require app_id on every verified notification to prevent cross-tenant replay.
-  const notifyAppId = params.get("app_id")?.trim();
+  const notifyAppId = param("app_id");
   if (!notifyAppId || notifyAppId !== ctx.appId) {
     throw new PaymentError({
       code: "validation",
@@ -72,7 +80,7 @@ export async function verifyAndParseAlipayWebhook(
   }
 
   if (ctx.sellerId) {
-    const notifySellerId = params.get("seller_id")?.trim();
+    const notifySellerId = param("seller_id");
     if (!notifySellerId || notifySellerId !== ctx.sellerId) {
       throw new PaymentError({
         code: "validation",
@@ -82,13 +90,13 @@ export async function verifyAndParseAlipayWebhook(
     }
   }
 
-  const tradeStatus = params.get("trade_status") ?? undefined;
-  const gmtRefund = params.get("gmt_refund") ?? undefined;
-  const outBizNo = params.get("out_biz_no") ?? undefined;
+  const tradeStatus = param("trade_status");
+  const gmtRefund = param("gmt_refund");
+  const outBizNo = param("out_biz_no");
   // Prefer `send_back_fee` (actual single-refund disbursement) over `refund_fee`
   // (which Alipay defines as cumulative refunded total on the trade).
-  const sendBackFeeRaw = params.get("send_back_fee") ?? undefined;
-  const refundFeeRaw = params.get("refund_fee") ?? undefined;
+  const sendBackFeeRaw = param("send_back_fee");
+  const refundFeeRaw = param("refund_fee");
   const sendBackFeeFen = sendBackFeeRaw ? yuanToFen(sendBackFeeRaw) : 0;
   const refundFeeFen = refundFeeRaw ? yuanToFen(refundFeeRaw) : 0;
   const isRefundNotification = Boolean(
@@ -104,17 +112,17 @@ export async function verifyAndParseAlipayWebhook(
     });
   }
 
-  const outTradeNo = params.get("out_trade_no") ?? undefined;
-  const tradeNo = params.get("trade_no") ?? undefined;
+  const outTradeNo = param("out_trade_no");
+  const tradeNo = param("trade_no");
   const notifyId =
-    params.get("notify_id")?.trim() ||
+    param("notify_id") ??
     `${tradeNo ?? outTradeNo ?? "alipay"}:${isRefundNotification ? `refund:${outBizNo ?? (sendBackFeeFen > 0 ? sendBackFeeFen : refundFeeFen)}` : tradeStatus}`;
   const rawRecord: Record<string, string> = {};
   for (const [k, v] of params.entries()) {
     rawRecord[k] = v;
   }
 
-  const totalAmount = params.get("total_amount") ?? undefined;
+  const totalAmount = param("total_amount");
   const settledAmount = isRefundNotification
     ? sendBackFeeFen > 0
       ? sendBackFeeFen
@@ -130,9 +138,7 @@ export async function verifyAndParseAlipayWebhook(
     provider: ALIPAY_PROVIDER_NAME,
     type: eventType,
     occurredAt: toIsoFromAlipayTime(
-      (isRefundNotification ? gmtRefund : params.get("gmt_payment")) ??
-        params.get("notify_time") ??
-        undefined,
+      (isRefundNotification ? gmtRefund : param("gmt_payment")) ?? param("notify_time"),
       ctx.nowFn(),
     ),
     orderId: outTradeNo,
@@ -140,7 +146,7 @@ export async function verifyAndParseAlipayWebhook(
     refundId: isRefundNotification ? outBizNo : undefined,
     providerRefundId:
       isRefundNotification && tradeNo && outBizNo ? `${tradeNo}:${outBizNo}` : undefined,
-    customerId: params.get("buyer_open_id") ?? params.get("buyer_id") ?? undefined,
+    customerId: param("buyer_open_id") ?? param("buyer_id"),
     amount: settledAmount,
     currency: settledAmount !== undefined ? "CNY" : undefined,
     metadata: decodePassbackParams(params.get("passback_params")),

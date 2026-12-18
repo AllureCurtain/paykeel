@@ -72,13 +72,18 @@ function resolveCreemWebhookType(
 export interface VerifyCreemWebhookContext {
   webhookSecret: string;
   expectedMode: CreemMode;
+  maxWebhookBodyBytes?: number;
+  nowFn: () => number;
 }
 
 export async function verifyAndParseCreemWebhook(
   input: WebhookInput,
   ctx: VerifyCreemWebhookContext,
 ): Promise<NormalizedWebhookEvent> {
-  const { headers, rawBytes, rawText } = await extractRawWebhook(input, CREEM_PROVIDER_NAME);
+  const { headers, rawBytes, rawText } = await extractRawWebhook(input, {
+    provider: CREEM_PROVIDER_NAME,
+    maxBodyBytes: ctx.maxWebhookBodyBytes,
+  });
   const sigHeader = headers.get("creem-signature");
   if (!sigHeader) {
     throw new PaymentError({
@@ -141,7 +146,8 @@ export async function verifyAndParseCreemWebhook(
     });
   }
 
-  assertCreemMode(ctx.expectedMode, object, "webhook");
+  assertCreemMode(ctx.expectedMode, payload, "webhook");
+  assertCreemMode(ctx.expectedMode, object, "webhook.object");
 
   const normalizedType = resolveCreemWebhookType(eventType, object);
   if (!normalizedType) {
@@ -155,9 +161,20 @@ export async function verifyAndParseCreemWebhook(
 
   const metadata = toStringRecord(object.metadata);
   const orderObj = isRecord(object.order) ? object.order : {};
+  const orderMeta = toStringRecord(orderObj.metadata);
   const lastTx = isRecord(object.last_transaction) ? object.last_transaction : {};
+  const lastTxMeta = toStringRecord(lastTx.metadata);
   const txObj = isRecord(object.transaction) ? object.transaction : {};
   const txMeta = toStringRecord(txObj.metadata);
+  const checkoutObj = isRecord(object.checkout) ? object.checkout : {};
+  const checkoutMeta = toStringRecord(checkoutObj.metadata);
+  const mergedMetadata = {
+    ...checkoutMeta,
+    ...orderMeta,
+    ...lastTxMeta,
+    ...txMeta,
+    ...metadata,
+  };
 
   const isSub = eventType.startsWith("subscription.");
   const isRefund = eventType === "refund.created";
@@ -188,13 +205,20 @@ export async function verifyAndParseCreemWebhook(
     eventId,
     provider: CREEM_PROVIDER_NAME,
     type: normalizedType,
-    occurredAt: toIsoTimestamp(payload.created_at) ?? new Date().toISOString(),
+    occurredAt: toIsoTimestamp(payload.created_at) ?? new Date(ctx.nowFn()).toISOString(),
     orderId:
       asString(object.request_id) ??
+      asString(checkoutObj.request_id) ??
       metadata.order_id ??
       metadata.orderId ??
       txMeta.order_id ??
-      txMeta.orderId,
+      txMeta.orderId ??
+      lastTxMeta.order_id ??
+      lastTxMeta.orderId ??
+      orderMeta.order_id ??
+      orderMeta.orderId ??
+      checkoutMeta.order_id ??
+      checkoutMeta.orderId,
     providerOrderId: isRefund
       ? (asString(txObj.id) ?? asString(object.transaction_id))
       : eventType === "subscription.paid"
@@ -210,8 +234,8 @@ export async function verifyAndParseCreemWebhook(
       ? toIsoTimestamp(object.current_period_end_date ?? object.current_period_end)
       : undefined,
     amount,
-    currency: rawCurrency ? rawCurrency.toUpperCase() : undefined,
-    metadata: Object.keys(metadata).length > 0 ? metadata : txMeta,
+    currency: amount !== undefined && rawCurrency ? rawCurrency.toUpperCase() : undefined,
+    metadata: mergedMetadata,
     raw: payload,
   };
 }

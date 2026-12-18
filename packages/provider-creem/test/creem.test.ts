@@ -528,4 +528,359 @@ describe("@paykeel/provider-creem", () => {
       }),
     ).rejects.toMatchObject({ code: "signature_invalid", provider: "creem" });
   });
+
+  it("merges tx + object metadata, checks top-level webhook mode, and validates config & input edges", async () => {
+    expect(() => createCreemProvider({ apiKey: "", webhookSecret: WEBHOOK_SECRET })).toThrowError(
+      expect.objectContaining({ code: "validation" }),
+    );
+    expect(() => createCreemProvider({ apiKey: TEST_KEY, webhookSecret: "" })).toThrowError(
+      expect.objectContaining({ code: "validation" }),
+    );
+    expect(() =>
+      createCreemProvider({ apiKey: TEST_KEY, webhookSecret: WEBHOOK_SECRET, timeoutMs: -1 }),
+    ).toThrowError(expect.objectContaining({ code: "validation" }));
+
+    const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/v1/checkouts")) {
+        const sent = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        // Whitespace-only optional fields should be omitted cleanly
+        expect(sent.success_url).toBeUndefined();
+        expect(sent.customer).toBeUndefined();
+        return jsonResponse({ id: "ch_no_url", mode: "test" });
+      }
+      if (url.includes("/v1/transactions?transaction_id=tran_failed_1")) {
+        return jsonResponse({
+          id: "tran_failed_1",
+          status: "failed",
+          amount: 1000,
+          currency: "USD",
+          mode: "test",
+        });
+      }
+      if (url.includes("/v1/transactions?transaction_id=tran_void_1")) {
+        return jsonResponse({
+          id: "tran_void_1",
+          status: "void",
+          amount: 1000,
+          currency: "USD",
+          mode: "test",
+        });
+      }
+      if (url.includes("/v1/customers/billing")) {
+        return jsonResponse({ mode: "test" });
+      }
+      if (url.includes("/v1/subscriptions?subscription_id=sub_html")) {
+        return new Response("<html>502</html>", { status: 502 });
+      }
+      if (url.includes("/v1/subscriptions?subscription_id=sub_paused")) {
+        return jsonResponse({
+          id: "sub_paused",
+          status: "paused",
+          mode: "test",
+          product: { id: "prod_1", billing_period: "every-six-months" },
+        });
+      }
+      throw new Error(`Unexpected Creem URL: ${url}`);
+    });
+
+    const creem = createCreemProvider({
+      apiKey: TEST_KEY,
+      webhookSecret: WEBHOOK_SECRET,
+      baseUrl: LOCAL_BASE,
+      fetch: fetchMock,
+    });
+
+    // Missing checkout_url -> provider_error
+    await expect(
+      creem.createCheckout({
+        orderId: "ord_trim",
+        productId: "prod_1",
+        successUrl: "   ",
+        customerId: "   ",
+        customerEmail: "   ",
+      }),
+    ).rejects.toMatchObject({ code: "provider_error" });
+
+    // Validation errors on empty inputs
+    await expect(creem.createCheckout({ orderId: " ", productId: "p1" })).rejects.toMatchObject({
+      code: "validation",
+    });
+    await expect(creem.createCheckout({ orderId: "o1" })).rejects.toMatchObject({
+      code: "validation",
+    });
+    await expect(creem.getOrder({})).rejects.toMatchObject({ code: "validation" });
+    await expect(creem.getSubscription({ subscriptionId: "" })).rejects.toMatchObject({
+      code: "validation",
+    });
+    await expect(creem.cancelSubscription({ subscriptionId: "" })).rejects.toMatchObject({
+      code: "validation",
+    });
+    await expect(creem.createPortalSession({ customerId: "" })).rejects.toMatchObject({
+      code: "validation",
+    });
+    await expect(creem.createPortalSession({ customerId: "cus_1" })).rejects.toMatchObject({
+      code: "provider_error",
+    });
+    await expect(creem.getSubscription({ subscriptionId: "sub_html" })).rejects.toMatchObject({
+      code: "provider_error",
+      statusCode: 502,
+    });
+
+    const failedTx = await creem.getOrder({ providerOrderId: "tran_failed_1" });
+    expect(failedTx.status).toBe("failed");
+    const voidTx = await creem.getOrder({ providerOrderId: "tran_void_1" });
+    expect(voidTx.status).toBe("closed");
+
+    const pausedSub = await creem.getSubscription({ subscriptionId: "sub_paused" });
+    expect(pausedSub.status).toBe("paused");
+    expect(pausedSub.interval).toBe("month");
+    expect(pausedSub.intervalCount).toBe(6);
+
+    // Webhook: top-level mode mismatch, metadata merge, missing signature, bad JSON, missing fields, unknown eventType
+    async function sign(rawBody: string) {
+      return bytesToHex(await hmacSha256Sign(WEBHOOK_SECRET, rawBody));
+    }
+
+    const topLevelProdMismatch = JSON.stringify({
+      id: "evt_prod_mismatch",
+      eventType: "checkout.completed",
+      mode: "prod",
+      object: { id: "ch_1" },
+    });
+    await expect(
+      creem.verifyAndParseWebhook({
+        headers: { "creem-signature": await sign(topLevelProdMismatch) },
+        rawBody: topLevelProdMismatch,
+      }),
+    ).rejects.toMatchObject({ code: "validation" });
+
+    const mergedRefundBody = JSON.stringify({
+      id: "evt_ref_merge",
+      eventType: "refund.created",
+      created_at: 1_750_000_000_000,
+      object: {
+        id: "ref_1",
+        mode: "test",
+        status: "succeeded",
+        refund_amount: 300,
+        refund_currency: "usd",
+        metadata: { reason: "customer" },
+        transaction: {
+          id: "tran_1",
+          metadata: { order_id: "ord_from_tx", plan: "pro" },
+        },
+      },
+    });
+    const mergedRefundEvt = await creem.verifyAndParseWebhook({
+      headers: { "creem-signature": await sign(mergedRefundBody) },
+      rawBody: mergedRefundBody,
+    });
+    expect(mergedRefundEvt.type).toBe("refund.succeeded");
+    expect(mergedRefundEvt.orderId).toBe("ord_from_tx");
+    expect(mergedRefundEvt.metadata).toEqual({
+      order_id: "ord_from_tx",
+      plan: "pro",
+      reason: "customer",
+    });
+
+    await expect(creem.verifyAndParseWebhook({ headers: {}, rawBody: "{}" })).rejects.toMatchObject(
+      { code: "signature_invalid" },
+    );
+
+    const invalidJson = "{broken";
+    await expect(
+      creem.verifyAndParseWebhook({
+        headers: { "creem-signature": await sign(invalidJson) },
+        rawBody: invalidJson,
+      }),
+    ).rejects.toMatchObject({ code: "validation" });
+
+    const arrayJson = "[]";
+    await expect(
+      creem.verifyAndParseWebhook({
+        headers: { "creem-signature": await sign(arrayJson) },
+        rawBody: arrayJson,
+      }),
+    ).rejects.toMatchObject({ code: "validation" });
+
+    const missingFields = JSON.stringify({ id: "evt_only_id" });
+    await expect(
+      creem.verifyAndParseWebhook({
+        headers: { "creem-signature": await sign(missingFields) },
+        rawBody: missingFields,
+      }),
+    ).rejects.toMatchObject({ code: "validation" });
+
+    const unknownEvt = JSON.stringify({
+      id: "evt_unknown",
+      eventType: "dispute.created",
+      object: { id: "dp_1", mode: "test" },
+    });
+    await expect(
+      creem.verifyAndParseWebhook({
+        headers: { "creem-signature": await sign(unknownEvt) },
+        rawBody: unknownEvt,
+      }),
+    ).rejects.toMatchObject({ code: "unsupported" });
+  });
+
+  it("validates mode/enums/maxWebhookBodyBytes, requires checkout id, preserves tran_ metadata orderId, merges nested webhook metadata, and uses now() fallback", async () => {
+    expect(() =>
+      createCreemProvider({
+        apiKey: TEST_KEY,
+        webhookSecret: WEBHOOK_SECRET,
+        mode: "sandbox" as unknown as "test",
+      }),
+    ).toThrowError(expect.objectContaining({ code: "validation" }));
+    expect(() =>
+      createCreemProvider({
+        apiKey: TEST_KEY,
+        webhookSecret: WEBHOOK_SECRET,
+        maxWebhookBodyBytes: -5,
+      }),
+    ).toThrowError(expect.objectContaining({ code: "validation" }));
+
+    const fetchMock = vi.fn(async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.endsWith("/v1/checkouts")) {
+        return jsonResponse({ checkout_url: "https://creem.io/checkout/missing-id", mode: "test" });
+      }
+      if (url.includes("/v1/transactions?transaction_id=tran_meta_1")) {
+        return jsonResponse({
+          id: "tran_meta_1",
+          status: "paid",
+          amount: 1990,
+          currency: "usd",
+          order: "ord_creem_internal",
+          metadata: { order_id: "ord_merchant_authoritative" },
+          mode: "test",
+        });
+      }
+      throw new Error(`Unexpected Creem URL: ${url}`);
+    });
+
+    const fixedNow = Date.UTC(2026, 11, 18, 12, 0, 0);
+    const creem = createCreemProvider({
+      apiKey: TEST_KEY,
+      webhookSecret: WEBHOOK_SECRET,
+      baseUrl: LOCAL_BASE,
+      fetch: fetchMock,
+      now: () => fixedNow,
+    });
+
+    // Invalid paymentType / interval
+    await expect(
+      creem.createCheckout({
+        orderId: "ord_bad_pt",
+        productId: "prod_1",
+        paymentType: "prepaid" as unknown as "one_time",
+      }),
+    ).rejects.toMatchObject({ code: "validation", provider: "creem" });
+
+    await expect(
+      creem.createCheckout({
+        orderId: "ord_bad_int",
+        productId: "prod_1",
+        paymentType: "subscription",
+        interval: "quarter" as unknown as "month",
+      }),
+    ).rejects.toMatchObject({ code: "validation", provider: "creem" });
+
+    // Missing upstream checkout data.id -> provider_error
+    await expect(
+      creem.createCheckout({ orderId: "ord_no_id", productId: "prod_1" }),
+    ).rejects.toMatchObject({ code: "provider_error", provider: "creem" });
+
+    // getOrder("tran_...") prefers upstream metadata.order_id over caller orderId fallback
+    const txOrder = await creem.getOrder({
+      providerOrderId: "tran_meta_1",
+      orderId: "ord_caller_guess",
+    });
+    expect(txOrder.orderId).toBe("ord_merchant_authoritative");
+    expect(txOrder.status).toBe("succeeded");
+
+    // Webhook: nested checkout/order/last_transaction metadata + request_id + now() fallback + currency omitted without amount
+    async function sign(rawBody: string) {
+      return bytesToHex(await hmacSha256Sign(WEBHOOK_SECRET, rawBody));
+    }
+
+    const subPaidBody = JSON.stringify({
+      id: "evt_sub_nested_meta",
+      eventType: "subscription.paid",
+      object: {
+        id: "sub_nested_1",
+        mode: "test",
+        status: "active",
+        currency: "usd",
+        checkout: {
+          request_id: "ord_from_checkout_req",
+          metadata: { source: "checkout", shared: "from_checkout" },
+        },
+        order: {
+          metadata: { tier: "pro", shared: "from_order" },
+        },
+        last_transaction: {
+          id: "tran_nested_1",
+          metadata: { cycle: "2" },
+        },
+      },
+    });
+    const nestedEvt = await creem.verifyAndParseWebhook({
+      headers: { "creem-signature": await sign(subPaidBody) },
+      rawBody: subPaidBody,
+    });
+    expect(nestedEvt.type).toBe("payment.succeeded");
+    expect(nestedEvt.orderId).toBe("ord_from_checkout_req");
+    expect(nestedEvt.providerOrderId).toBe("tran_nested_1");
+    expect(nestedEvt.occurredAt).toBe(new Date(fixedNow).toISOString());
+    expect(nestedEvt.amount).toBeUndefined();
+    expect(nestedEvt.currency).toBeUndefined();
+    expect(nestedEvt.metadata).toEqual({
+      source: "checkout",
+      tier: "pro",
+      cycle: "2",
+      shared: "from_order",
+    });
+
+    // Provider-level maxWebhookBodyBytes
+    const smallCreem = createCreemProvider({
+      apiKey: TEST_KEY,
+      webhookSecret: WEBHOOK_SECRET,
+      maxWebhookBodyBytes: 48,
+    });
+    const bigBody = JSON.stringify({ id: "evt_big", pad: "x".repeat(100) });
+    await expect(
+      smallCreem.verifyAndParseWebhook({
+        headers: { "creem-signature": await sign(bigBody) },
+        rawBody: bigBody,
+      }),
+    ).rejects.toMatchObject({ code: "validation", statusCode: 413, provider: "creem" });
+
+    // Invalid baseUrl & runtime metadata validation
+    expect(() =>
+      createCreemProvider({ apiKey: TEST_KEY, webhookSecret: WEBHOOK_SECRET, baseUrl: "   " }),
+    ).toThrowError(expect.objectContaining({ code: "validation", provider: "creem" }));
+    await expect(
+      creem.createCheckout({
+        orderId: "ord_bad_meta",
+        productId: "prod_1",
+        metadata: ["not-record"] as unknown as Record<string, string>,
+      }),
+    ).rejects.toMatchObject({ code: "validation", provider: "creem" });
+
+    // Upstream getSubscription / cancelSubscription missing `id` throws provider_error
+    const creemMissingSubId = createCreemProvider({
+      apiKey: TEST_KEY,
+      webhookSecret: WEBHOOK_SECRET,
+      baseUrl: LOCAL_BASE,
+      fetch: async () => jsonResponse({ mode: "test", status: "active" }),
+    });
+    await expect(
+      creemMissingSubId.getSubscription({ subscriptionId: "sub_no_id" }),
+    ).rejects.toMatchObject({ code: "provider_error", provider: "creem" });
+    await expect(
+      creemMissingSubId.cancelSubscription({ subscriptionId: "sub_no_id" }),
+    ).rejects.toMatchObject({ code: "provider_error", provider: "creem" });
+  });
 });

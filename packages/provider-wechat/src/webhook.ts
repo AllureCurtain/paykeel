@@ -25,13 +25,17 @@ export interface VerifyWechatWebhookContext extends WechatSignatureVerifierOptio
   appId: string;
   mchId: string;
   apiV3Key: string;
+  maxWebhookBodyBytes?: number;
 }
 
 export async function verifyAndParseWechatWebhook(
   input: WebhookInput,
   ctx: VerifyWechatWebhookContext,
 ): Promise<NormalizedWebhookEvent> {
-  const { headers, rawBytes, rawText } = await extractRawWebhook(input, WECHAT_PROVIDER_NAME);
+  const { headers, rawBytes, rawText } = await extractRawWebhook(input, {
+    provider: WECHAT_PROVIDER_NAME,
+    maxBodyBytes: ctx.maxWebhookBodyBytes,
+  });
 
   // Step 1: Cryptographically verify RSA-SHA256 signature on unmodified raw wire bytes FIRST.
   await verifyWechatSignatureHeaders(headers, rawBytes, true, ctx);
@@ -158,7 +162,8 @@ export async function verifyAndParseWechatWebhook(
       providerOrderId: asString(decrypted.transaction_id),
       customerId: asString(payerObj.openid),
       amount: total,
-      currency: (asString(amountObj.currency) ?? "CNY").toUpperCase(),
+      currency:
+        total !== undefined ? (asString(amountObj.currency) ?? "CNY").toUpperCase() : undefined,
       metadata: decodeWechatAttachMetadata(asString(decrypted.attach)),
       raw: { envelope, decrypted },
     };
@@ -197,7 +202,10 @@ export async function verifyAndParseWechatWebhook(
       refundId: asString(decrypted.out_refund_no),
       providerRefundId: asString(decrypted.refund_id),
       amount: refundAmount,
-      currency: (asString(amountObj.currency) ?? "CNY").toUpperCase(),
+      currency:
+        refundAmount !== undefined
+          ? (asString(amountObj.currency) ?? "CNY").toUpperCase()
+          : undefined,
       metadata: {},
       raw: { envelope, decrypted },
     };
