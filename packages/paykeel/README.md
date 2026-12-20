@@ -1,5 +1,9 @@
 # Paykeel
 
+[![CI](https://github.com/AllureCurtain/paykeel/actions/workflows/ci.yml/badge.svg)](https://github.com/AllureCurtain/paykeel/actions/workflows/ci.yml)
+[![npm version](https://img.shields.io/npm/v/paykeel.svg)](https://www.npmjs.com/package/paykeel)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/AllureCurtain/paykeel/blob/main/LICENSE)
+
 Edge-native, zero-Node-dependency TypeScript unified payment SDK built exclusively on Web Standard APIs (`fetch` + `crypto.subtle`), connecting directly to official payment APIs:
 
 - **Global providers:** Stripe (`paykeel/stripe`), Creem (`paykeel/creem`)
@@ -7,13 +11,51 @@ Edge-native, zero-Node-dependency TypeScript unified payment SDK built exclusive
 - **Framework webhook adapters:** Web Standard, Hono, TanStack Start, Next.js App Router (`paykeel/adapters`)
 - **Offline testing & AI Agent harness:** `MockProvider` + signed WebCrypto webhook generator (`paykeel/testing`)
 
+## Installation
+
+```bash
+pnpm add paykeel
+# or: npm install paykeel
+# or: bun add paykeel
+# or: deno add npm:paykeel
+```
+
+The umbrella `paykeel` package exposes tree-shakeable subpaths (`paykeel/core`, `paykeel/stripe`, `paykeel/creem`, `paykeel/alipay`, `paykeel/wechat`, `paykeel/adapters`, `paykeel/testing`). Each package is also published individually as `@paykeel/core`, `@paykeel/provider-*`, `@paykeel/adapters`, and `@paykeel/testing` for direct standalone imports.
+
 ## Core Design Principles
 
-1. **100% Web Standard Runtime:** Zero `node:*` imports, zero `Buffer`, zero `process.env`, zero external npm runtime dependencies. Runs natively on Cloudflare Workers (without `nodejs_compat`), Vercel Edge, Deno, Bun, and Node.js 20+.
-2. **Integer Minor Units Only:** All monetary amounts use positive safe integers in minor units (`{ amount: 1990, currency: "USD" }` or `{ amount: 1990, currency: "CNY" }`), eliminating floating-point precision bugs. (`money` and `subject` may be omitted for catalog-driven `productId` checkouts on Stripe and Creem.)
+1. **100% Web Standard Runtime:** Zero `node:*` imports, zero `Buffer`, zero `process.env`, zero external npm runtime dependencies. Runs natively on Cloudflare Workers (without `nodejs_compat`), Vercel Edge, Deno, Bun, and Node.js 20+. CI exercises Node.js 20/22/24, real Cloudflare `workerd` (without `nodejs_compat`), Deno, and Bun.
+2. **Integer Minor Units Only:** All monetary amounts use positive safe integers in minor units, eliminating floating-point precision bugs. (`money` and `subject` may be omitted for catalog-driven `productId` checkouts on Stripe and Creem.) Minor-unit exponents differ by ISO 4217 currency — never assume every currency is `÷100`; use `getCurrencyExponent(currency)` or `CURRENCY_EXPONENTS` when converting display prices:
+
+   | Exponent | Example currencies                                                                                                    | Example                                                                                             |
+   | -------- | --------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
+   | `0`      | `BIF`, `CLP`, `DJF`, `GNF`, `ISK`, `JPY`, `KMF`, `KRW`, `PYG`, `RWF`, `UGX`, `UYI`, `VND`, `VUV`, `XAF`, `XOF`, `XPF` | `{ amount: 100, currency: "JPY" }` = `¥100` (not `¥1.00`)                                           |
+   | `2`      | `USD`, `CNY`, `EUR`, `GBP` (default)                                                                                  | `{ amount: 1990, currency: "USD" }` = `$19.90`; `{ amount: 1990, currency: "CNY" }` = `¥19.90`      |
+   | `3`      | `BHD`, `IQD`, `JOD`, `KWD`, `LYD`, `OMR`, `TND`                                                                       | `{ amount: 1000, currency: "KWD" }` = `1.000 KWD`; `{ amount: 100, currency: "BHD" }` = `0.100 BHD` |
+   | `4`      | `CLF`, `UYW`                                                                                                          | `{ amount: 10000, currency: "CLF" }` = `1.0000 CLF`                                                 |
+
+   ```ts
+   import { CURRENCY_EXPONENTS, getCurrencyExponent } from "paykeel";
+   getCurrencyExponent("JPY"); // 0
+   getCurrencyExponent("KWD"); // 3
+   getCurrencyExponent("USD"); // 2
+   ```
+
 3. **Explicit Capability Gating:** Every provider exposes a frozen `capabilities` matrix; unsupported operations fail deterministically with `PaymentError` (`code === "unsupported"`).
-4. **Never Auto-Retry Payment Writes:** Mutating calls (`createCheckout`, `refund`, `closeOrder`, `cancelSubscription`) never retry automatically on network or response-body timeout; they throw `PaymentError` (`code === "network_error"`, `isWriteUnknown === true`) so business logic reconciles via `getOrder()` or `getRefund()` first.
+4. **Never Auto-Retry Payment Writes:** Mutating calls (`createCheckout`, `refund`, `closeOrder`, `cancelSubscription`) never retry automatically on network or response-body timeout; they throw `PaymentError` (`code === "network_error"`, `isWriteUnknown === true`) so business logic reconciles via `getOrder()` or `getRefund()` first. Outbound requests reject 30x redirects by default (`redirect: "error"`), stream responses under a 4 MiB cap, and support explicit `redirect` / `maxResponseBytes` overrides on `edgeFetchRaw`.
 5. **Raw-Byte Webhook Verification First:** `verifyAndParseWebhook` verifies signatures against unmodified wire bytes before JSON parsing or `AEAD_AES_256_GCM` decryption.
+
+## Provider Extensions, Quantity & Request Tracing
+
+- **Typed `providerOptions` escape hatch (whitelist-validated):**
+  - `providerOptions.stripe`: `trialDays`, `allowPromotionCodes`, `automaticTax`, `locale`, `integrationIdentifier`.
+  - `providerOptions.creem`: `discountCode`.
+  - `providerOptions.alipay`: `target` (`"page" | "wap"`), `disablePayChannels` (the legacy `metadata.alipay_target` remains accepted but is stripped from `passback_params`).
+  - `providerOptions.wechat`: `h5Info` (`type`, `wapUrl`, `wapName`, `appName`, `appUrl`, `packageName`, H5 mode only).
+  - Unknown option keys or options for another provider are rejected with `validation`.
+- **`quantity?: number`** (positive safe integer, default `1`): mapped to Stripe line-item `quantity` and Creem `units`; Alipay and WeChat reject `quantity > 1` with `validation` (encode the total in `money.amount`).
+- **Upstream `requestId`:** result objects and `PaymentError` carry `requestId` extracted from `Stripe-Request-Id`, `Wechatpay-Request-Id`, `Alipay-Trace-Id`, `Request-Id`, or `X-Request-Id` when present. `PaymentError.toJSON()` omits `raw` so `JSON.stringify(err)` is safe for logs while `err.raw` remains available for explicit debugging.
+- **Webhook risk events:** normalized `WebhookEventType` includes `dispute.created`, `dispute.closed`, and `fraud.warning` (mapped from Stripe `charge.dispute.*` / `radar.early_fraud_warning.created` and Creem `dispute.created`).
 
 ## Provider Capability Matrix
 
@@ -25,6 +67,7 @@ Edge-native, zero-Node-dependency TypeScript unified payment SDK built exclusive
 | `customerPortal`       | Yes                       | Yes                     | No (`unsupported`)           | No (`unsupported`)               |
 | `refund` / `getRefund` | Yes                       | No (`unsupported`)      | Yes                          | Yes                              |
 | `closeOrder`           | Yes                       | No (`unsupported`)      | Yes                          | Yes                              |
+| `quantity > 1`         | Yes                       | Yes                     | No (`validation`)            | No (`validation`)                |
 | `webhookVerify`        | `hmac-sha256`             | `hmac-sha256`           | `rsa-sha256`                 | `rsa-sha256+aes-256-gcm`         |
 
 ## Quickstart
@@ -39,7 +82,7 @@ const wechat = createPaymentClient(
     appId: env.WECHAT_APP_ID,
     mchId: env.WECHAT_MCH_ID,
     mchSerialNo: env.WECHAT_MCH_SERIAL_NO,
-    privateKey: env.WECHAT_PRIVATE_KEY, // PKCS#8 or PKCS#1 PEM / bare Base64
+    privateKey: env.WECHAT_PRIVATE_KEY, // PKCS#8 or PKCS#1 PEM / bare Base64 / escaped \n
     apiV3Key: env.WECHAT_API_V3_KEY,
     wechatpayPublicKey: env.WECHAT_PUBLIC_KEY, // SPKI / PKCS#1 / X.509 CERTIFICATE PEM / bare Base64
     wechatpayPublicKeyId: env.WECHAT_PUBLIC_KEY_ID, // PUB_KEY_ID_...
@@ -55,6 +98,7 @@ const session = await wechat.createCheckout({
   subject: "Pro Annual Plan",
   mode: "qrcode",
 });
+console.log(session.requestId); // upstream Wechatpay-Request-Id when present
 
 // 2. Mount verified + AES-256-GCM decrypted webhook in one line (Hono / Cloudflare Workers)
 app.post(
@@ -62,7 +106,7 @@ app.post(
   createHonoWebhookHandler({
     provider: wechat,
     onEvent: async (event) => {
-      // Deduplicate by (event.provider, event.eventId) and credit user account
+      // Deduplicate by (event.provider, event.eventId) in an atomic DB transaction and credit user
     },
     onError: (error) => {
       // Inspect full diagnostic error internally; HTTP response is automatically sanitized
@@ -86,7 +130,7 @@ paykeel/
 │   ├── testing/          # @paykeel/testing — Offline MockProvider & HMAC webhook signer
 │   └── paykeel/          # paykeel — Tree-shakeable aggregator (./core, ./stripe, ./creem, ./alipay, ./wechat, ./adapters, ./testing)
 ├── examples/
-│   └── cloudflare-worker/ # Zero-nodejs_compat Cloudflare Worker + Hono 4-provider example
+│   └── cloudflare-worker/ # Zero-nodejs_compat Cloudflare Worker + Hono + Valibot + D1 atomic ledger example (schema.sql included)
 ├── docs/
 │   ├── guides/
 │   │   ├── cloudflare-waf.md
@@ -95,6 +139,7 @@ paykeel/
 ├── scripts/
 │   ├── check-edge-purity.mjs
 │   ├── check-packages.mjs
+│   ├── check-ts5-consumer.mjs
 │   ├── test-dist-smoke.mjs
 │   └── sandbox/{stripe,creem,alipay,wechat}.mjs
 ├── AGENTS.md             # AI Coding Agent integration & offline testing guide
@@ -113,17 +158,20 @@ pnpm run test           # Unit test suite on Node.js
 pnpm run test:workers   # Real Cloudflare workerd runtime suite (without nodejs_compat)
 pnpm run test:coverage  # V8 coverage report
 pnpm run test:dist      # Direct Node ESM smoke test against built dist/ outputs
-pnpm run check:packages # Packed tarball verification via publint --strict and attw (esm-only)
+pnpm run check:packages # Packed tarball verification via publint --strict and attw (esm-only) + root/package README sync
+pnpm run check:ts5      # Downstream TypeScript 5.x consumer type-check against built .d.ts files
 pnpm run check:example  # Cloudflare Worker dry-run bundle via Wrangler
 ```
 
+CI additionally runs the `dist/` smoke suite on Deno and Bun, plus CodeQL and Dependabot checks.
+
 ## Live Sandbox Verification
 
-| Provider                             | Verification Status                                         | Verified Flows                                                                                                                                                                                                                                                                         |
-| ------------------------------------ | ----------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Stripe** (`paykeel/stripe`)        | Live Test Mode verified on Cloudflare `workerd`             | One-time & subscription Checkout, `getOrder`, `closeOrder`, partial/full `refund`, `getRefund`, `getSubscription`, `cancelSubscription`, live `createPortalSession`, live `Stripe-Signature` webhooks                                                                                  |
-| **Creem** (`paykeel/creem`)          | Live Test Mode verified on Cloudflare `workerd`             | One-time & recurring subscription Checkout, `getOrder` (`ch_...` & `tran_...`), live `creem-signature` webhooks (with recurring `checkout.completed` ignored so `subscription.paid` credits once), `getSubscription`, live Customer Portal, scheduled & immediate `cancelSubscription` |
-| **Alipay V3** (`paykeel/alipay`)     | Live Open Platform Sandbox verified on Cloudflare `workerd` | `alipay.trade.page.pay` browser payment, `alipay.trade.precreate` QR + `closeOrder`, live RSA2-signed `TRADE_SUCCESS` & refund async notifications (`passback_params` metadata round-trip + `"success"` ack), partial & full `refund`, `getRefund`, `getOrder`                         |
-| **WeChat Pay V3** (`paykeel/wechat`) | Offline Node.js & `workerd` verified                        | RSA-SHA256 signing/verification, Public Key & X.509 certificate extraction, `AEAD_AES_256_GCM` decryption, Native/JSAPI/H5/refund/close flows (live merchant-account E2E pending business `mch_id`)                                                                                    |
+| Provider                             | Verification Status                                              | Verified Flows                                                                                                                                                                                                                                                                               |
+| ------------------------------------ | ---------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Stripe** (`paykeel/stripe`)        | Live Test Mode / Sandbox verified on Cloudflare `workerd`        | One-time & subscription Checkout, `getOrder` (`cs_`/`pi_`/`in_`), `closeOrder`, partial/full `refund` (`cs_` subscription invoice resolution), `getRefund`, `getSubscription`, `cancelSubscription`, live `createPortalSession`, live `Stripe-Signature` webhooks incl. dispute/fraud events |
+| **Creem** (`paykeel/creem`)          | Live Test Mode verified on Cloudflare `workerd`                  | One-time & recurring subscription Checkout, `getOrder` (`ch_...` & `tran_...`), live `creem-signature` webhooks (with recurring `checkout.completed` ignored so `subscription.paid` credits once), `getSubscription`, live Customer Portal, scheduled & immediate `cancelSubscription`       |
+| **Alipay V3** (`paykeel/alipay`)     | Live Open Platform Sandbox verified on Cloudflare `workerd`      | `alipay.trade.page.pay` / `wap.pay` browser payment, `alipay.trade.precreate` QR + `closeOrder`, live RSA2-signed `TRADE_SUCCESS` & refund async notifications (`passback_params` metadata round-trip + `"success"` ack), partial & full `refund`, `getRefund`, `getOrder`                   |
+| **WeChat Pay V3** (`paykeel/wechat`) | Offline Node.js & `workerd` verified (live merchant E2E pending) | RSA-SHA256 signing/verification, Public Key & X.509 certificate extraction, `AEAD_AES_256_GCM` decryption, Native/JSAPI/H5/refund/close flows (live 1-fen merchant-account E2E pending business `mch_id`; see sandbox checklist)                                                             |
 
 See [docs/guides/sandbox-testing.md](docs/guides/sandbox-testing.md) and `.env.sandbox.example` for runnable real-gateway smoke tests across all four providers.

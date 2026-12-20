@@ -4,7 +4,7 @@
 
 ## Packages & Subpath Exports
 
-- `paykeel` / `paykeel/core`: Core client factory (`createPaymentClient`), `PaymentError` (`unauthorized` | `forbidden` | `validation` | `unsupported` | `not_found` | `conflict` | `rate_limited` | `signature_invalid` | `provider_error` | `network_error`), HTTP helpers (`edgeFetch`, `edgeFetchRaw`), money helpers (`normalizeMoney`, `assertMinorUnitAmount`), and unified contracts (`PaymentProvider` including `getRefund`).
+- `paykeel` / `paykeel/core`: Core client factory (`createPaymentClient`), `PaymentError` (`unauthorized` | `forbidden` | `validation` | `unsupported` | `not_found` | `conflict` | `rate_limited` | `signature_invalid` | `provider_error` | `network_error`; carries `requestId`, `isWriteUnknown`, and `toJSON()` omitting `raw`), HTTP helpers (`edgeFetchRaw`, deprecated `edgeFetch`; `redirect: "error"` default, streaming `maxResponseBytes` default 4 MiB), request tracing (`extractRequestId`), money helpers (`normalizeMoney`, `assertMinorUnitAmount`, `CURRENCY_EXPONENTS`, `getCurrencyExponent`), and unified contracts (`PaymentProvider` including `getRefund`, typed `providerOptions`, `quantity`, result `requestId`).
 - `paykeel/stripe`: Direct Stripe REST + `Stripe-Signature` HMAC-SHA256 provider (`createStripeProvider`, `STRIPE_CAPABILITIES`).
 - `paykeel/creem`: Direct Creem MoR REST + `creem-signature` HMAC-SHA256 provider (`createCreemProvider`, `CREEM_CAPABILITIES`).
 - `paykeel/alipay`: Direct Alipay OpenAPI V3 REST + RSA2 (`ALIPAY-SHA256withRSA`) provider (`createAlipayProvider`, `ALIPAY_CAPABILITIES`, `fenToYuan`, `yuanToFen`, `formatAlipayCstTimestamp`).
@@ -14,10 +14,14 @@
 
 ## Critical Integration Rules
 
-- Monetary amounts MUST be positive safe integers in minor units (`cents` / `fen`), e.g. `{ amount: 1990, currency: "USD" }`. (`money` and `subject` are optional for catalog-driven `productId` checkouts on Stripe and Creem.)
+- Monetary amounts MUST be positive safe integers in minor units, e.g. `{ amount: 1990, currency: "USD" }`. (`money` and `subject` are optional for catalog-driven `productId` checkouts on Stripe and Creem.) Never assume every currency is `÷100`: `JPY`/`KRW`/`VND` have exponent `0`, `BHD`/`KWD`/`OMR` exponent `3`, `CLF`/`UYW` exponent `4`; query `getCurrencyExponent(currency)` / `CURRENCY_EXPONENTS`.
+- `quantity` (positive integer, default 1) is supported on Stripe/Creem; Alipay/WeChat reject `quantity > 1`. Use typed `providerOptions.{stripe,creem,alipay,wechat}` for provider-specific parameters (whitelist-validated).
+- Results and `PaymentError` carry upstream `requestId`; `PaymentError.toJSON()` excludes `raw` so `JSON.stringify(err)` is safe for logs.
+- Webhook events include `dispute.created`, `dispute.closed`, and `fraud.warning` (Stripe & Creem where applicable).
+- WeChat `trade_state: "REFUND"` includes partial refunds (`refundedAmount` is `undefined`); reconcile via local ledger + `getRefund()` + refund webhooks. Alipay supports public-key mode only and `fund_change: "N"` is `pending` unless `gmt_refund_pay` is present. Creem requires explicit `mode` for non-standard API key prefixes and rejects `ord_...` in `getOrder`.
 - Never auto-retry write operations (`createCheckout`, `refund`, `closeOrder`, `cancelSubscription`) when `isPaymentError(err) && err.isWriteUnknown === true`; reconcile via `getOrder()` or `getRefund()` first.
 - Pass the untouched Web Standard `Request` directly to `verifyAndParseWebhook` / `createWebhookHandler` without calling `request.json()` beforehand.
-- Deduplicate normalized webhook events in your database by `(event.provider, event.eventId)`.
+- Deduplicate normalized webhook events in your database by `(event.provider, event.eventId)` in an atomic transaction with ledger settlement (e.g. Cloudflare D1 `env.DB.batch([...])`, no `INSERT OR IGNORE` followed by a separate write).
 - On Alipay and WeChat Pay, `CheckoutSession.providerOrderId` is `undefined` until settlement; query pending orders by `orderId`.
 
 ## Documentation Map
@@ -29,4 +33,4 @@
 - `docs/providers/creem.md`: Creem MoR setup & mode mapping (`prod` / `test`).
 - `docs/providers/alipay.md`: Alipay OpenAPI V3 RSA2 & sandbox setup.
 - `docs/providers/wechat.md`: WeChat Pay APIv3 & `PUB_KEY_ID_` public key setup.
-- `examples/cloudflare-worker/src/index.ts`: End-to-end 4-provider Cloudflare Worker + Hono example with Bearer-protected management routes.
+- `examples/cloudflare-worker/src/index.ts` (+ `schema.sql`): End-to-end 4-provider Cloudflare Worker + Hono + Valibot + D1 atomic ledger example with Bearer-protected management routes.

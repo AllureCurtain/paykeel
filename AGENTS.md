@@ -6,13 +6,13 @@ Paykeel (`paykeel`) is an MIT-licensed, edge-native, zero-Node-dependency TypeSc
 
 Always import only the subpaths required by the target application:
 
-- `paykeel` / `paykeel/core`: `createPaymentClient`, `PaymentError`, `isPaymentError`, `normalizeMoney`, `assertMinorUnitAmount`, unified TypeScript types.
+- `paykeel` / `paykeel/core`: `createPaymentClient`, `PaymentError` (`requestId`, `toJSON()` excluding `raw`), `isPaymentError`, `normalizeMoney`, `assertMinorUnitAmount`, `CURRENCY_EXPONENTS`, `getCurrencyExponent`, `extractRequestId`, `edgeFetchRaw`, unified TypeScript types (including `providerOptions`, `quantity`, `requestId` on results).
 - `paykeel/stripe`: `createStripeProvider`, `STRIPE_CAPABILITIES`
 - `paykeel/creem`: `createCreemProvider`, `CREEM_CAPABILITIES`
 - `paykeel/alipay`: `createAlipayProvider`, `ALIPAY_CAPABILITIES`, `fenToYuan`, `yuanToFen`, `formatAlipayCstTimestamp`
 - `paykeel/wechat`: `createWechatPayProvider`, `WECHATPAY_CAPABILITIES`
 - `paykeel/adapters`: `createWebhookHandler`, `createHonoWebhookHandler`, `createTanStackWebhookHandler`, `createNextWebhookHandler`
-- `paykeel/testing`: `MockProvider`, `signMockWebhook`, `createMockWebhookRequest`
+- `paykeel/testing`: `MockProvider`, `signMockWebhook`, `createMockWebhookRequest` (supports normalized risk events `dispute.created`, `dispute.closed`, `fraud.warning`)
 
 > **Strict Boundary:** Never import `@paykeel/core/internal` in application code. WebCrypto primitives are internal to `@paykeel/*` packages.
 
@@ -20,11 +20,18 @@ Always import only the subpaths required by the target application:
 
 When integrating or extending Paykeel, NEVER violate these invariants:
 
-1. **Integer Minor Currency Units Only:** Every monetary value (`Money`) MUST be a positive safe integer in minor units (`{ amount: 1990, currency: "USD" }` for `$19.90`, `{ amount: 1990, currency: "CNY" }` for `¥19.90`). Never pass floats (`19.9`). (`money` and `subject` may be omitted for catalog-driven `productId` checkouts on Stripe and Creem; whenever supplied, `money` is still strictly validated.)
+1. **Integer Minor Currency Units Only:** Every monetary value (`Money`) MUST be a positive safe integer in minor units (`{ amount: 1990, currency: "USD" }` for `$19.90`, `{ amount: 1990, currency: "CNY" }` for `¥19.90`). Never pass floats (`19.9`). (`money` and `subject` may be omitted for catalog-driven `productId` checkouts on Stripe and Creem; whenever supplied, `money` is still strictly validated.) **Check the ISO 4217 exponent before converting display prices:** `JPY`/`KRW`/`VND` (and other 0-decimal currencies) use exponent `0` so `100` = `¥100`/`₩100`/`₫100` (not `1.00`); `BHD`/`KWD`/`OMR` use exponent `3`; `CLF`/`UYW` use exponent `4`; default is `2`. Use `getCurrencyExponent(currency)` / `CURRENCY_EXPONENTS`.
 2. **Check `provider.capabilities` Before Calling Optional Features:** Subscriptions and customer billing portals are supported on `stripe` and `creem`, NOT on `alipay` or `wechat`. Refunds (`refund` and `getRefund`) and `closeOrder` are NOT supported on `creem`. Unsupported methods throw `PaymentError` with `code === "unsupported"`. Also note `cancelAtPeriodEnd: boolean` is decoupled from terminal `status === "canceled"`.
 3. **Never Auto-Retry `isWriteUnknown` Mutations:** When `createCheckout`, `refund`, `closeOrder`, or `cancelSubscription` throws `PaymentError` with `code === "network_error"` and `isWriteUnknown === true`, upstream state is indeterminate. Query `provider.getOrder(...)` or `provider.getRefund(...)` first before retrying with the SAME `orderId` / `refundId`.
 4. **Pass Untouched `Request` to Webhook Verification:** Never call `await request.json()` before `verifyAndParseWebhook(request)` or `createWebhookHandler(...)`. Signatures are verified on exact raw wire bytes prior to JSON parsing or AES-256-GCM decryption.
-5. **Idempotent Downstream Ledger Settlement:** Paykeel verifies authenticity and normalizes events, while your database layer MUST deduplicate by `(event.provider, event.eventId)` in an atomic transaction before granting credits or entitlements.
+5. **Idempotent Downstream Ledger Settlement:** Paykeel verifies authenticity and normalizes events, while your database layer MUST deduplicate by `(event.provider, event.eventId)` in an atomic transaction before granting credits or entitlements. Do not use non-atomic `INSERT OR IGNORE` followed by a separate ledger write; on Cloudflare D1 use `env.DB.batch([insertEvent, insertLedger])` and treat a UNIQUE constraint conflict as an already-processed duplicate (HTTP 200). See `examples/cloudflare-worker/schema.sql`.
+
+### Provider Extensions, Quantity & Tracing
+
+- **`quantity?: number`** (positive safe integer, default `1`): mapped to Stripe line-item `quantity` and Creem `units`; Alipay and WeChat reject `quantity > 1` with `validation` (put the total in `money.amount`).
+- **Typed `providerOptions`** (whitelisted, unknown keys or other-provider keys fail with `validation`): `stripe` (`trialDays`, `allowPromotionCodes`, `automaticTax`, `locale`, `integrationIdentifier`), `creem` (`discountCode`), `alipay` (`target`, `disablePayChannels`; deprecated `metadata.alipay_target` still accepted but stripped from `passback_params`), `wechat` (`h5Info`, H5 mode only).
+- **`requestId`:** result objects and `PaymentError` preserve upstream request/trace IDs (`Stripe-Request-Id`, `Wechatpay-Request-Id`, `Alipay-Trace-Id`, `Request-Id`, `X-Request-Id`). `PaymentError.toJSON()` omits `raw`, so `JSON.stringify(err)` is log-safe; read `err.raw` explicitly when debugging.
+- **Provider-specific caveats:** WeChat `trade_state: "REFUND"` (mapped to status `"refunded"`) includes **partial** refunds and `refundedAmount` is always `undefined`; reconcile exact refunds via local ledger + `getRefund()` + refund webhooks. Alipay `fund_change: "N"` is `pending` unless `gmt_refund_pay` is present; `webhookToleranceSeconds` defaults to `0`. Creem unknown API key prefixes without explicit `mode` throw `validation`; `getOrder` rejects `ord_...`; pending orders may return placeholder `{ amount: 0, currency: "USD" }` (never use for accounting); `webhookToleranceSeconds` defaults to `0`. Stripe uses API version `2026-11-18.endive`, supports `basil+` invoice payment paths and `cs_`/`in_` order/refund resolution, and prefers restricted `rk_*` keys + Stripe Sandboxes; when enabling `automaticTax`, configure Stripe Tax registrations first or tax is silently `$0`.
 
 ## 3. Offline Testing Playbook for AI Agents (`paykeel/testing`)
 
@@ -67,5 +74,5 @@ mock.failNext("refund", "network_error"); // throws PaymentError { code: "networ
 
 ## 4. Repository Verification Commands (For Contributors)
 
-- Zero `node:*` imports, zero `Buffer`, zero `process.*`, and zero external npm runtime `dependencies` are enforced by `scripts/check-edge-purity.mjs`.
-- Always run `pnpm run check` (runs Biome lint/format, builds ESM + `.d.ts` via `tsdown`, runs `tsc --noEmit` across all packages and examples, scans edge purity, runs Vitest on both Node.js and real Cloudflare `workerd` without `nodejs_compat`, runs the direct `dist/` ESM smoke test, verifies packed tarballs with `publint --strict` and `attw`, and runs `wrangler deploy --dry-run`).
+- Zero `node:*` imports, zero `Buffer`, zero `process.*`, and zero external npm runtime `dependencies` are enforced by `scripts/check-edge-purity.mjs` using the TypeScript Compiler AST (`ts.createSourceFile`), not regex/lexer heuristics.
+- Always run `pnpm run check` (runs Biome lint/format, builds ESM + `.d.ts` via `tsdown`, runs `tsc --noEmit` across all packages and examples, scans edge purity, runs Vitest on both Node.js and real Cloudflare `workerd` without `nodejs_compat`, runs the direct `dist/` ESM smoke test, verifies packed tarballs with `publint --strict` and `attw`, and runs `wrangler deploy --dry-run`). Also run `pnpm run check:ts5` for downstream TypeScript 5.x `.d.ts` compatibility. CI additionally runs the smoke suite on Deno and Bun, CodeQL, and Dependabot; root `README.md` must stay byte-identical to `packages/paykeel/README.md` (enforced by `check:packages`).

@@ -4,8 +4,10 @@ Thank you for your interest in contributing to Paykeel!
 
 ## Prerequisites
 
-- Node.js `>= 20.0.0` (Node 22 recommended)
+- Node.js `>= 22.0.0` for the local development and build toolchain (matches `engines.node` in root `package.json`; Node 22 LTS recommended). Built package artifacts support Node.js `>= 20.0.0` at runtime.
 - pnpm `>= 9.0.0` (Corepack will automatically match `packageManager` in root `package.json`)
+
+> **Runtime support:** Published packages target Node.js `>= 20`, Cloudflare Workers (without `nodejs_compat`), Deno, and Bun. CI exercises the built `dist/` smoke suite on Node 20, Cloudflare `workerd`, Deno, and Bun.
 
 ## Setup
 
@@ -28,7 +30,7 @@ pnpm run check
 - `pnpm run lint` — Biome lint & formatting check.
 - `pnpm run build` — Build ESM bundles and `.d.ts` files for all 8 packages via `tsdown`.
 - `pnpm run typecheck` — Strict TypeScript checking across all packages and examples.
-- `pnpm run check:edge` — AST/comment-aware scan ensuring zero Node builtins/globals and zero external runtime dependencies.
+- `pnpm run check:edge` — TypeScript Compiler AST scan ensuring zero Node builtins/globals and zero external runtime dependencies.
 - `pnpm run test` — Vitest suite on Node.js.
 - `pnpm run test:workers` — Vitest suite on real Cloudflare `workerd` (without `nodejs_compat`).
 - `pnpm run test:dist` — Direct Node ESM smoke test importing compiled `dist/` outputs without Vite aliases.

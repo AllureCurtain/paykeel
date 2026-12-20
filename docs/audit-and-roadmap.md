@@ -292,31 +292,31 @@
 
 ### Phase 1：止血修复 + `0.1.0` 首次发布（建议立即执行，约 0.5–1 天）
 
-- [ ] **修复 P0-1**：改造 `examples/cloudflare-worker` D1 去重为 `DB.batch` 单事务原子写入 + 有界本地 fallback + 失败重试单测。
-- [ ] **修复 P0-2**：`edgeFetchRaw` 默认 `redirect: "error"` + 流式 `maxResponseBytes`（默认 4 MiB）+ 超时 `reader.cancel()` 消除死代码。
-- [ ] **修复 P0-3**：Stripe 升级默认 `apiVersion` 至 `2026-11-18.endive`、修复 `basil+` Invoice `providerOrderId` 与订阅 `cs_` 查退款/退款、消除 `refund.updated` + `refund.failed` 双发。
-- [ ] **修复 P0-4（代码部分）**：WeChat 严格校验 `REFUND.SUCCESS` 的 `refund_status`、统一验签 header `trim()`、在代码注释和 `docs/providers/wechat.md` 醒目标注 `trade_state="REFUND"` 包含部分退款。
-- [ ] **修复 P1-6**：
-  - 在 `.github/workflows/ci.yml` 增加 Deno & Bun 运行 `scripts/test-dist-smoke.mjs`；
-  - 统一 `CONTRIBUTING.md` 与根 `package.json` 的 Node 版本要求；
-  - 修复 4 个 `packages/provider-*/README.md` 绝对链接，增加根与 `packages/paykeel/README.md` 一致性校验；
-- [ ] **执行首次发布**：
-  - 全量运行 `pnpm run check` + `pnpm run test:coverage` 通过；
-  - 推送 `main` 确认 GitHub Actions 全绿（含 Node 20/22/24 + workerd + Deno + Bun）；
-  - 在 npm 占住 `paykeel` 与 `@paykeel` org，完成 `0.1.0` 发布并随后切换为 **npm OIDC Trusted Publishing**；
-  - 打 `v0.1.0` tag、发布 GitHub Release，并在 `README.md` 添加 CI / npm / license badges。
+- [x] **修复 P0-1**：改造 `examples/cloudflare-worker` D1 去重为 `DB.batch` 单事务原子写入 + 有界本地 fallback + 失败重试单测。
+- [x] **修复 P0-2**：`edgeFetchRaw` 默认 `redirect: "error"` + 流式 `maxResponseBytes`（默认 4 MiB）+ 超时 `reader.cancel()` 消除死代码。
+- [x] **修复 P0-3**：Stripe 升级默认 `apiVersion` 至 `2026-11-18.endive`、修复 `basil+` Invoice `providerOrderId` 与订阅 `cs_` 查退款/退款、消除 `refund.updated` + `refund.failed` 双发。
+- [x] **修复 P0-4（代码部分）**：WeChat 严格校验 `REFUND.SUCCESS` 的 `refund_status`、统一验签 header `trim()`、在代码注释和 `docs/providers/wechat.md` 醒目标注 `trade_state="REFUND"` 包含部分退款。
+- [x] **修复 P1-6**：
+  - [x] 在 `.github/workflows/ci.yml` 增加 Deno & Bun 运行 `scripts/test-dist-smoke.mjs`；
+  - [x] 统一 `CONTRIBUTING.md` 与根 `package.json` 的 Node 版本要求；
+  - [x] 修复 4 个 `packages/provider-*/README.md` 绝对链接，增加根与 `packages/paykeel/README.md` 一致性校验；
+- [ ] **执行首次发布**（本地门禁、`README.md` badges 与 OIDC 发布流程文档已就绪，待推送 `main`、在 npm 首次发布并打 tag）：
+  - [x] 全量运行 `pnpm run check` + `pnpm run test:coverage` 通过；
+  - [ ] 推送 `main` 确认 GitHub Actions 全绿（含 Node 20/22/24 + workerd + Deno + Bun）；
+  - [ ] 在 npm 占住 `paykeel` 与 `@paykeel` org，完成 `0.1.0` 发布并随后切换为 **npm OIDC Trusted Publishing**；
+  - [ ] 打 `v0.1.0` tag、发布 GitHub Release，并在 `README.md` 添加 CI / npm / license badges（badges 已添加）。
 
 ### Phase 2：真机收口 + 协议与安全深度加固（`0.1.1` / `0.1.2`）
 
 - [ ] **完成 P0-4（真机联调）**：准备微信支付企业/个体户商户号，实跑 `scripts/sandbox/wechat.mjs` 1 分钱全链路（下单、支付回调、`closeOrder` 204 验签、部分/全额退款与退款通知），更新 `docs/guides/sandbox-testing.md`。
-- [ ] **落地 P1-1**：Stripe 对齐受限密钥 `rk_*` 与 Sandboxes 文档、支持 `integrationIdentifier`、补齐 `Idempotency-Key` 与 255 字符校验、补充 Stripe Tax 税务注册提示。
-- [ ] **落地 P1-2**：`CryptoKey` 懒缓存下沉至 provider 实例消除多租户 LRU 抖动、`toArrayBuffer` 零拷贝优化、严格化 canonical DER / 尾部字节 / 裸 Base64 X.509 校验并补齐 OpenSSL 交叉测试向量。
-- [ ] **落地 P1-3 & P1-4**：收口 Alipay（`fund_change="N"` 细化、可选 `webhookToleranceSeconds`、证书模式边界文档）与 Creem（核实 `Idempotency-Key`、未知前缀 key 禁止静默落 `live`、`ord_` 前缀校验、可选重放窗口）。
-- [ ] **落地 P2-5**：配置 `.github/dependabot.yml`、CodeQL 与 TS 5.x 消费端 `.d.ts` 兼容检查。
+- [x] **落地 P1-1**：Stripe 对齐受限密钥 `rk_*` 与 Sandboxes 文档、支持 `integrationIdentifier`、补齐 `Idempotency-Key` 与 255 字符校验、补充 Stripe Tax 税务注册提示。
+- [x] **落地 P1-2**：`CryptoKey` 懒缓存下沉至 provider 实例消除多租户 LRU 抖动、`toArrayBuffer` 零拷贝优化、严格化 canonical DER / 尾部字节 / 裸 Base64 X.509 校验并补齐 OpenSSL 交叉测试向量。
+- [x] **落地 P1-3 & P1-4**：收口 Alipay（`fund_change="N"` 细化、可选 `webhookToleranceSeconds`、证书模式边界文档）与 Creem（核实 `Idempotency-Key`、未知前缀 key 禁止静默落 `live`、`ord_` 前缀校验、可选重放窗口）。
+- [x] **落地 P2-5**：配置 `.github/dependabot.yml`、CodeQL 与 TS 5.x 消费端 `.d.ts` 兼容检查。
 
 ### Phase 3：生产级扩展性跃升（`0.2.0`）
 
-- [ ] **落地 P1-5**：设计并实现类型安全 `providerOptions` + `quantity` + WeChat H5 自定义 `h5Info`；全链路透传 `requestId`；实现 `PaymentError.toJSON()` 脱敏 `raw`；完善零/三小数货币提示与工具。
-- [ ] **落地风控/争议事件**：在 `WebhookEventType` 增加 `dispute.created` / `dispute.closed` 等事件并接入 Stripe 与 Creem。
-- [ ] **落地 P2-1 & P2-2**：用 TypeScript Compiler AST 重写 `scripts/check-edge-purity.mjs`；在 `examples/cloudflare-worker` 引入 `valibot`。
+- [x] **落地 P1-5**：设计并实现类型安全 `providerOptions` + `quantity` + WeChat H5 自定义 `h5Info`；全链路透传 `requestId`；实现 `PaymentError.toJSON()` 脱敏 `raw`；完善零/三小数货币提示与工具。
+- [x] **落地风控/争议事件**：在 `WebhookEventType` 增加 `dispute.created` / `dispute.closed` 等事件并接入 Stripe 与 Creem。
+- [x] **落地 P2-1 & P2-2**：用 TypeScript Compiler AST 重写 `scripts/check-edge-purity.mjs`；在 `examples/cloudflare-worker` 引入 `valibot`。
 - [ ] **按需规划 P2-3 & P2-4**：订阅恢复/变更、多渠道路由、原生 App 支付模式，以及基于 `@peculiar/x509` 的独立证书扩展包 `@paykeel/x509`。

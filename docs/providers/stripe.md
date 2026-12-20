@@ -1,12 +1,22 @@
 # Stripe 渠道接入与密钥配置指南（`paykeel/stripe`）
 
-`@paykeel/provider-stripe`（或 `paykeel/stripe`）直接通过标准 `fetch` 与 WebCrypto `HMAC-SHA256` 对接 Stripe 官方 REST API，零 `stripe` npm 包依赖。
+`@paykeel/provider-stripe`（或 `paykeel/stripe`）直接通过标准 `fetch` 与 WebCrypto `HMAC-SHA256` 对接 Stripe 官方 REST API，零 `stripe` npm 包依赖。默认 API 版本为 **`2026-11-18.endive`**。
 
-## 所需密钥配置
+## 所需密钥配置（最小权限受限密钥 `rk_*` + 独立 Sandbox）
 
-1. **`apiKey`**：在 Stripe Dashboard -> **Developers -> API keys** 获取：
-   - 测试环境：`sk_test_...` 或受限密钥 `rk_test_...`
-   - 生产环境：`sk_live_...` 或受限密钥 `rk_live_...`
+1. **`apiKey`**：在 Stripe Dashboard -> **Developers -> API keys** 优先创建**最小权限受限密钥（Restricted Key）**：
+   - 测试/Sandbox 环境：`rk_test_...`（或临时使用 `sk_test_...`）
+   - 生产环境：`rk_live_...`（或临时使用 `sk_live_...`）
+   - 推荐按需仅授予以下最小权限（Dashboard 中的实际权限名称可能随版本略有差异）：
+     - **Checkout Sessions**：读/写（`createCheckout`、`getOrder`、`closeOrder`）
+     - **PaymentIntents**：读/写（`getOrder`、`closeOrder` 取消、解析账单支付）
+     - **Charges**：读（展开 `latest_charge`、退款目标与已退金额）
+     - **Invoices**：读（订阅首付与 `in_...` 查单/退款解析）
+     - **Refunds**：读/写（`refund`、`getRefund`）
+     - **Subscriptions**：读/写（`getSubscription`、`cancelSubscription`）
+     - **Customers**：读/写（`createPortalSession` 及订阅客户解析）
+     - **Billing Portal Sessions**：写（`createPortalSession`）
+   - 生产与测试请使用**独立的 Stripe Sandboxes**（`https://dashboard.stripe.com/sandboxes`）而非共享旧 Test Mode 数据，避免测试数据/Webhook 与生产配置混淆。
 2. **`webhookSecret`**：在 **Developers -> Webhooks** 添加回调端点（路径如 `/api/webhooks/pay/stripe`），订阅以下事件并复制签名密钥 `whsec_...`：
    - `checkout.session.completed`
    - `checkout.session.async_payment_succeeded`
@@ -15,11 +25,11 @@
    - `invoice.paid` / `invoice.payment_failed`
    - `customer.subscription.created` / `customer.subscription.updated` / `customer.subscription.deleted`
    - `refund.created` / `refund.updated` / `refund.failed`（唯一退款事件源，携带精确的 `refundId`、`providerRefundId` 与单笔退款金额）
+   - `charge.dispute.created` / `charge.dispute.closed`（归一化为 `dispute.created` / `dispute.closed`）
+   - `radar.early_fraud_warning.created`（归一化为 `fraud.warning`，需启用 Stripe Radar）
+3. **`integrationIdentifier`**（可选）：调用 `checkout.sessions.create` 时作为 `integration_identifier` 发送的类型安全标识（默认 `"paykeel"`）。SDK 会在配置值或单次覆盖值后自动追加 8 位随机十六进制后缀（按 provider 实例生成），并校验总长度不超过 255 字节，便于 Stripe 侧识别集成来源而无需自行拼接随机数。
 
-> **防重复入账 / 重复退款说明：**
-> - **订阅首付防重复**：用户完成订阅结账时，Stripe 会同时发出 `checkout.session.completed`（`mode: "subscription"`）与 `invoice.paid`（`billing_reason: "subscription_create"`，携带完整 `orderId`、`subscriptionId` 与 `metadata`）。Paykeel 将 `mode === "subscription"`（以及非收款的 `mode === "setup"`）的 `checkout.session.completed` / `checkout.session.async_payment_succeeded` 显式忽略（`unsupported`，返回 HTTP 200），使一次性付款由 `checkout.session.completed` 唯一驱动、订阅首付及续费由 `invoice.paid` 唯一驱动，杜绝重复入账。
-> - **发票历史事件防重复**：Stripe 会在同一张发票支付成功时同时发送 `invoice.paid` 与历史事件 `invoice.payment_succeeded`（且两者 `event.id` 不同）。Paykeel **仅将 `invoice.paid` 映射为 `payment.succeeded`**，`invoice.payment_succeeded` 会被显式忽略（`unsupported`，由适配器返回 HTTP 200）。
-> - **单笔退款防重复**：Paykeel 仅以 `refund.created` / `refund.updated` / `refund.failed` 作为退款事件源，并显式忽略两类重复来源：（1）无状态跃迁的 `refund.updated`（如卡组织回填 `destination_details`，`data.previous_attributes` 不含 `status` 变更，同时完整保留异步退款 `pending -> succeeded / failed` 的状态跃迁）；（2）旧版 `charge.refunded`（在现代 Stripe API 中默认不展开 `refunds` 列表且仅报告累计退款额 `amount_refunded`，忽略它可彻底杜绝全量订阅时的重复退款与累计金额误入账）。
+> **Stripe Tax 税务注册地避坑提示：** 当启用 `providerOptions.stripe.automaticTax: true`（映射为 `automatic_tax: { enabled: true }`）时，必须先在 Stripe Dashboard -> **Tax -> Registrations**（或经 Registrations API）配置有效的税务注册地。若未配置注册地，Stripe 不会报错，而是会**静默按 `$0` 税额**结账。上线自动计税前请务必核对注册地与商品 tax code。
 
 ## 初始化示例
 
@@ -29,18 +39,36 @@ import { createStripeProvider } from "paykeel/stripe";
 
 const stripe = createPaymentClient(
   createStripeProvider({
-    apiKey: env.STRIPE_SECRET_KEY,
+    apiKey: env.STRIPE_SECRET_KEY, // 推荐 rk_test_... / rk_live_...
     webhookSecret: env.STRIPE_WEBHOOK_SECRET,
     mode: "live", // 可选："test" | "live"，开启后强制校验密钥前缀与 livemode 防串环境
+    integrationIdentifier: "acme-billing", // 可选；SDK 自动追加随机后缀
   }),
 );
 ```
 
 ## 关键行为说明
 
-- **金额单位与目录商品**：统一使用整数最小货币单位（如美元美分 `{ amount: 1999, currency: "USD" }` 表示 `$19.99`）。若传入已有 Stripe Price ID（`productId: "price_..."`），可省略 `money` 与 `subject`。
-- **幂等保护**：`createCheckout` 自动携带 `Idempotency-Key: paykeel:checkout:${orderId}`，`refund` 自动携带 `Idempotency-Key: paykeel:refund:${refundId}`。
-- **查单与关单兼容**：`getOrder` 与 `closeOrder` 同时支持 `cs_...`（Checkout Session，关单调用 `/expire`）与 `pi_...`（PaymentIntent，关单调用 `/cancel`）。`requires_payment_method` 仅在存在 `last_payment_error` 时映射为 `failed`（尚未提交支付方式的新建订单保持 `pending`）；`payment_status === "no_payment_required"`（如 100% 优惠券或试用）会映射为 `succeeded`；`paidAt` 优先取自展开的 `latest_charge.created`，订阅结账（无 `payment_intent`）则取自展开的 `invoice.status_transitions.paid_at`。
-- **退款与退款对账**：`refund({ providerOrderId })` 支持传入 `pi_...`、`ch_...` 或 `cs_...`（内部自动解析对应 `pi_...`）。调用 `getRefund({ providerRefundId: "re_..." })` 可查询单笔退款状态，完成 `isWriteUnknown` 对账闭环。
+- **金额单位与目录商品**：统一使用整数最小货币单位（如美元美分 `{ amount: 1999, currency: "USD" }` 表示 `$19.99`）。若传入已有 Stripe Price ID（`productId: "price_..."`），可省略 `money` 与 `subject`。注意零/三/四小数货币：`JPY`/`KRW`/`VND` 无小数（`100` 即 `¥100`/`₩100`/`₫100`），`BHD`/`KWD`/`OMR` 为 3 位小数（`1000` 即 `1.000 KWD`），`CLF`/`UYW` 为 4 位小数；可用 `getCurrencyExponent(currency)` 查询 ISO 4217 小数位数，切勿一律按 `÷100` 换算。
+- **数量与类型安全渠道参数**：
+  - `CreateCheckoutInput.quantity`（正整数，默认 `1`）映射为 `line_items[0].quantity`。
+  - `providerOptions.stripe` 支持且仅支持：`trialDays`（正整数，仅订阅模式，映射 `subscription_data.trial_period_days`）、`allowPromotionCodes`（布尔，映射 `allow_promotion_codes`）、`automaticTax`（布尔，映射 `automatic_tax: { enabled }`，启用前请核对税务注册地）、`locale`（非空字符串）、`integrationIdentifier`（按单覆盖配置并自动追加随机后缀）。未知键会被白名单校验拒绝。
+- **幂等保护（全写操作 + 255 字节上限）**：
+  - 自动默认幂等键：`createCheckout` -> `paykeel:checkout:${orderId}`，`refund` -> `paykeel:refund:${refundId}`，`closeOrder` -> `paykeel:closeOrder:${id}`，`cancelSubscription` -> `paykeel:cancelSubscription:${subscriptionId}:${immediate|period_end}`，`createPortalSession` -> `paykeel:portal:${customerId}:${hash(returnUrl)}`。
+  - 各写操作均支持显式 `idempotencyKey` 覆盖；SDK 会校验其为非空字符串且不超过 Stripe 的 **255 UTF-8 字节**限制。
+- **查单与关单兼容**：
+  - `getOrder` 支持 `cs_...`（Checkout Session）、`pi_...`（PaymentIntent）与 `in_...`（Invoice）；`closeOrder` 支持 `cs_...` 与 `pi_...`。
+  - 同时兼容 `basil`+ 新版 Invoice（`invoice.payments.data[].payment.payment_intent` / `.charge`）与旧版顶层 `invoice.payment_intent` / `invoice.charge` 双路径解析；必要时会对订阅/发票单补发一次 `GET /v1/invoices/{id}?expand[]=payment_intent.latest_charge`（遵守 Stripe 最多 4 层 expand 限制）。
+  - 订阅 Checkout Session 的 `session.payment_intent` 为 `null` 时，`getOrder({ providerOrderId: "cs_..." })` 会自动解析 `session.invoice` 下的支付引用来计算 `refundedAmount`、`paidAt` 与 `subscriptionId`。
+  - `requires_payment_method` 仅在存在 `last_payment_error` 时映射为 `failed`；`payment_status === "no_payment_required"` 映射为 `succeeded`；`paidAt` 优先取自展开的 `latest_charge.created` 或 `invoice.status_transitions.paid_at`。
+- **退款与退款对账**：
+  - `refund({ providerOrderId })` 支持 `pi_...`、`ch_...`、`cs_...` 与 `in_...`；订阅 `cs_...` 且无 `payment_intent` 时自动通过 Invoice 解析底层 `pi_...` / `ch_...` 再发起退款；无法解析时给出明确 `validation` 错误。
+  - 调用 `getRefund({ providerRefundId: "re_..." })` 可查询单笔退款状态，完成 `isWriteUnknown` 对账闭环。
+- **退款事件防双发**：`refund.updated` 仅在状态跃迁且结果为 `succeeded`（-> `refund.succeeded`）或 `canceled`（-> `refund.failed`）时映射；`failed` 状态由独立的 `refund.failed` 事件映射，避免 Stripe 同时发送 `refund.updated` 与 `refund.failed`（不同 `evt_` ID）导致下游两次触发。
+- **请求追踪与安全日志**：所有结果对象在响应含 `Stripe-Request-Id` 时附带 `requestId`；`PaymentError` 同样携带 `requestId`，且 `PaymentError.toJSON()` 默认**排除 `raw`**，可直接 `JSON.stringify(err)` 记录日志而不会泄露完整上游报文（调试时仍可显式读取 `err.raw`）。
 - **新版本 API 订阅周期兼容**：读取订阅 `currentPeriodStart` / `currentPeriodEnd` 时，自动兼容 `basil` 及更新 API 版本将周期字段移至 `items.data[0]` 的结构。
 - **密钥轮换**：Webhook 验签原生支持同一 `Stripe-Signature` 请求头中包含多个 `v1=...` 签名，平滑兼容 Stripe 滚动轮换密钥窗口。
+- **防重复入账说明**：
+  - **订阅首付**：`checkout.session.completed`（`mode: "subscription"` 或 `"setup"`）被显式忽略（`unsupported`，适配器返回 HTTP 200），一次性付款由 `checkout.session.completed` 唯一驱动、订阅首付/续费由 `invoice.paid` 唯一驱动。
+  - **发票历史事件**：仅将 `invoice.paid` 映射为 `payment.succeeded`，历史事件 `invoice.payment_succeeded` 被显式忽略（`unsupported`）。
+  - **单笔退款**：仅以 `refund.created` / `refund.updated`（仅状态跃迁）/ `refund.failed` 作为退款事件源；无状态跃迁的 `refund.updated` 与旧版 `charge.refunded` 均被忽略。
