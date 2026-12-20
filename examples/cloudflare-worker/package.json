@@ -5,7 +5,8 @@
   "type": "module",
   "dependencies": {
     "hono": "^4.13.27",
-    "paykeel": "workspace:*"
+    "paykeel": "workspace:*",
+    "valibot": "^1.6.0"
   },
   "scripts": {
     "typecheck": "tsc --noEmit"

@@ -1,31 +1,103 @@
 import { describe, expect, it, vi } from "vitest";
-import app, { type D1LikeDatabase, type WorkerEnv } from "../src/index.js";
+import app, {
+  type D1LikeDatabase,
+  type D1LikeResult,
+  type D1LikeStatement,
+  type WorkerEnv,
+} from "../src/index.js";
 
 const API_TOKEN = "paykeel-worker-test-secret-token";
 const STRIPE_WHSEC = "whsec_worker_test_secret";
 
-function createFakeD1(): { db: D1LikeDatabase; rows: Map<string, unknown[]> } {
-  const rows = new Map<string, unknown[]>();
+function createFakeD1(): {
+  db: D1LikeDatabase;
+  events: Map<string, unknown[]>;
+  ledger: Map<string, unknown[]>;
+  failNextLedgerInsert: () => void;
+} {
+  const events = new Map<string, unknown[]>();
+  const ledger = new Map<string, unknown[]>();
+  const statements = new WeakMap<
+    D1LikeStatement,
+    { table: "events" | "ledger"; bound: unknown[] }
+  >();
+  let shouldFailLedger = false;
+
+  function tableContext(table: "events" | "ledger") {
+    return {
+      map: table === "events" ? events : ledger,
+      tableName: table === "events" ? "paykeel_webhook_events" : "paykeel_ledger_entries",
+    };
+  }
+
+  function assertInsertAllowed(table: "events" | "ledger", bound: unknown[]) {
+    if (table === "ledger" && shouldFailLedger) {
+      shouldFailLedger = false;
+      throw new Error("D1_ERROR: simulated ledger insert failure: SQLITE_ERROR");
+    }
+    const { map, tableName } = tableContext(table);
+    const key = `${String(bound[0])}:${String(bound[1])}`;
+    if (map.has(key)) {
+      throw new Error(
+        `D1_ERROR: UNIQUE constraint failed: ${tableName}.provider, ${tableName}.event_id: SQLITE_CONSTRAINT`,
+      );
+    }
+    return key;
+  }
+
   const db: D1LikeDatabase = {
-    prepare(_query: string) {
-      let bound: unknown[] = [];
-      return {
+    prepare(query: string) {
+      const table: "events" | "ledger" | undefined = query.includes("paykeel_ledger_entries")
+        ? "ledger"
+        : query.includes("paykeel_webhook_events")
+          ? "events"
+          : undefined;
+      if (!table) {
+        throw new Error(`Fake D1 cannot execute query: ${query}`);
+      }
+      const info: { table: "events" | "ledger"; bound: unknown[] } = { table, bound: [] };
+      const statement: D1LikeStatement = {
         bind(...values: unknown[]) {
-          bound = values;
-          return this;
+          info.bound = values;
+          return statement;
         },
         async run() {
-          const key = `${String(bound[0])}:${String(bound[1])}`;
-          if (rows.has(key)) {
-            return { meta: { changes: 0 } };
-          }
-          rows.set(key, bound);
-          return { meta: { changes: 1 } };
+          const key = assertInsertAllowed(info.table, info.bound);
+          tableContext(info.table).map.set(key, [...info.bound]);
+          return { success: true, meta: { changes: 1 } };
         },
       };
+      statements.set(statement, info);
+      return statement;
+    },
+    async batch(batchStatements: D1LikeStatement[]) {
+      // Stage every statement and commit only when all succeed, matching D1 / SQLite
+      // `batch()` transaction rollback semantics.
+      const staged: Array<{ key: string; values: unknown[]; map: Map<string, unknown[]> }> = [];
+      for (const statement of batchStatements) {
+        const info = statements.get(statement);
+        if (!info) throw new Error("Unknown D1 statement");
+        const key = assertInsertAllowed(info.table, info.bound);
+        staged.push({
+          key,
+          values: [...info.bound],
+          map: tableContext(info.table).map,
+        });
+      }
+      for (const entry of staged) {
+        entry.map.set(entry.key, entry.values);
+      }
+      return staged.map((): D1LikeResult => ({ success: true, meta: { changes: 1 } }));
     },
   };
-  return { db, rows };
+  return {
+    db,
+    events,
+    ledger,
+    failNextLedgerInsert: () => {
+      shouldFailLedger = true;
+    },
+  };
 }
 
 async function signStripeWebhook(rawBody: string, secret: string): Promise<string> {
@@ -161,7 +233,7 @@ describe("examples/cloudflare-worker", () => {
     const infoSpy = vi.spyOn(console, "info").mockImplementation(() => {});
     const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
     try {
-      const { db, rows } = createFakeD1();
+      const { db, events, ledger } = createFakeD1();
       const env: WorkerEnv = {
         API_AUTH_TOKEN: API_TOKEN,
         DB: db,
@@ -199,8 +271,10 @@ describe("examples/cloudflare-worker", () => {
         env,
       );
       expect(first.status).toBe(200);
-      expect(rows.size).toBe(1);
-      expect(rows.has("stripe:evt_worker_dedup_1")).toBe(true);
+      expect(events.size).toBe(1);
+      expect(events.has("stripe:evt_worker_dedup_1")).toBe(true);
+      expect(ledger.size).toBe(1);
+      expect(ledger.has("stripe:evt_worker_dedup_1")).toBe(true);
 
       // Duplicate delivery hits D1 deduplication and still ACKs 200 idempotently
       const second = await app.request(
@@ -213,7 +287,8 @@ describe("examples/cloudflare-worker", () => {
         env,
       );
       expect(second.status).toBe(200);
-      expect(rows.size).toBe(1);
+      expect(events.size).toBe(1);
+      expect(ledger.size).toBe(1);
 
       // Tampered signature -> 400
       const tampered = await app.request(
@@ -228,6 +303,80 @@ describe("examples/cloudflare-worker", () => {
         env,
       );
       expect(tampered.status).toBe(400);
+    } finally {
+      infoSpy.mockRestore();
+      errorSpy.mockRestore();
+    }
+  });
+
+  it("rolls back the D1 webhook claim when ledger insertion fails and processes the provider retry", async () => {
+    const infoSpy = vi.spyOn(console, "info").mockImplementation(() => {});
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const { db, events, ledger, failNextLedgerInsert } = createFakeD1();
+      const env: WorkerEnv = {
+        API_AUTH_TOKEN: API_TOKEN,
+        DB: db,
+        STRIPE_SECRET_KEY: "sk_test_worker_123",
+        STRIPE_WEBHOOK_SECRET: STRIPE_WHSEC,
+      };
+
+      const rawBody = JSON.stringify({
+        id: "evt_worker_retry_1",
+        type: "checkout.session.completed",
+        livemode: false,
+        created: Math.floor(Date.now() / 1000),
+        data: {
+          object: {
+            id: "cs_worker_retry_1",
+            livemode: false,
+            mode: "payment",
+            payment_status: "paid",
+            amount_total: 2990,
+            currency: "usd",
+            metadata: { order_id: "ord_worker_retry_1" },
+          },
+        },
+      });
+      const sig = await signStripeWebhook(rawBody, STRIPE_WHSEC);
+      const requestInit = {
+        method: "POST",
+        headers: { "stripe-signature": sig, "content-type": "application/json" },
+        body: rawBody,
+      };
+
+      // First attempt: ledger insert fails -> batch rolls back -> HTTP 500
+      failNextLedgerInsert();
+      const failed = await app.request(
+        "http://localhost/api/webhooks/pay/stripe",
+        requestInit,
+        env,
+      );
+      expect(failed.status).toBe(500);
+      expect(events.size).toBe(0);
+      expect(ledger.size).toBe(0);
+
+      // Provider retry: event + ledger commit atomically -> HTTP 200
+      const retried = await app.request(
+        "http://localhost/api/webhooks/pay/stripe",
+        requestInit,
+        env,
+      );
+      expect(retried.status).toBe(200);
+      expect(events.size).toBe(1);
+      expect(events.has("stripe:evt_worker_retry_1")).toBe(true);
+      expect(ledger.size).toBe(1);
+      expect(ledger.has("stripe:evt_worker_retry_1")).toBe(true);
+
+      // Further retry is deduplicated without duplicating ledger credit
+      const duplicate = await app.request(
+        "http://localhost/api/webhooks/pay/stripe",
+        requestInit,
+        env,
+      );
+      expect(duplicate.status).toBe(200);
+      expect(events.size).toBe(1);
+      expect(ledger.size).toBe(1);
     } finally {
       infoSpy.mockRestore();
       errorSpy.mockRestore();

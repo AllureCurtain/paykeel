@@ -1,13 +1,10 @@
 import { Hono } from "hono";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
 import {
-  type BillingInterval,
-  type CheckoutMode,
   createPaymentClient,
   isPaymentError,
   type NormalizedWebhookEvent,
   PaymentError,
-  type PaymentIntentType,
   type PaymentProvider,
 } from "paykeel";
 import { createHonoWebhookHandler } from "paykeel/adapters";
@@ -15,12 +12,14 @@ import { createAlipayProvider } from "paykeel/alipay";
 import { createCreemProvider } from "paykeel/creem";
 import { createStripeProvider } from "paykeel/stripe";
 import { createWechatPayProvider } from "paykeel/wechat";
+import * as v from "valibot";
 
 /**
  * Minimal structural subset of Cloudflare D1Database so the example remains
- * zero-type-dependency while demonstrating atomic `(provider, event_id)` deduplication.
+ * zero-type-dependency while demonstrating atomic `(provider, event_id)` deduplication
+ * and ledger settlement in a single SQLite transaction via `DB.batch([...])`.
  *
- * Schema:
+ * Schema (see also `schema.sql`):
  * ```sql
  * CREATE TABLE IF NOT EXISTS paykeel_webhook_events (
  *   provider    TEXT NOT NULL,
@@ -33,15 +32,38 @@ import { createWechatPayProvider } from "paykeel/wechat";
  *   occurred_at TEXT NOT NULL,
  *   PRIMARY KEY (provider, event_id)
  * );
+ *
+ * CREATE TABLE IF NOT EXISTS paykeel_ledger_entries (
+ *   provider    TEXT NOT NULL,
+ *   event_id    TEXT NOT NULL,
+ *   event_type  TEXT NOT NULL,
+ *   order_id    TEXT,
+ *   refund_id   TEXT,
+ *   amount      INTEGER,
+ *   currency    TEXT,
+ *   occurred_at TEXT NOT NULL,
+ *   PRIMARY KEY (provider, event_id)
+ * );
  * ```
+ *
+ * `env.DB.batch([...])` runs both INSERTs in one SQLite transaction: if the ledger insert fails,
+ * the `paykeel_webhook_events` insert rolls back automatically so the provider's retry can be
+ * processed again (no permanent lost webhook). A duplicate delivery rolls the batch back on the
+ * `paykeel_webhook_events` primary key conflict, which is caught and acknowledged with HTTP 200.
  */
+export interface D1LikeResult {
+  success?: boolean;
+  meta?: { changes?: number };
+}
+
 export interface D1LikeStatement {
   bind(...values: unknown[]): D1LikeStatement;
-  run(): Promise<{ meta?: { changes?: number } }>;
+  run(): Promise<D1LikeResult>;
 }
 
 export interface D1LikeDatabase {
   prepare(query: string): D1LikeStatement;
+  batch(statements: D1LikeStatement[]): Promise<D1LikeResult[]>;
 }
 
 export interface WorkerEnv {
@@ -184,61 +206,69 @@ function mapPaymentErrorStatus(error: PaymentError): ContentfulStatusCode {
   }
 }
 
-// Fallback in-memory deduplication set for local `wrangler dev` smoke testing when no D1
+// Fallback bounded-FIFO deduplication set for local `wrangler dev` smoke testing when no D1
 // database is bound. Production deployments MUST bind `env.DB` (D1 / Postgres / KV+DO)
 // because Worker isolates do not share memory across instances or restarts.
+const LOCAL_FALLBACK_DEDUP_LIMIT = 1000;
 const localSeenEvents = new Set<string>();
 
-async function claimIdempotentWebhookEvent(
-  event: NormalizedWebhookEvent,
-  env: WorkerEnv,
-): Promise<boolean> {
-  if (env.DB) {
-    const res = await env.DB.prepare(
-      `INSERT OR IGNORE INTO paykeel_webhook_events
-        (provider, event_id, event_type, order_id, refund_id, amount, currency, occurred_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-    )
-      .bind(
-        event.provider,
-        event.eventId,
-        event.type,
-        event.orderId ?? null,
-        event.refundId ?? null,
-        event.amount ?? null,
-        event.currency ?? null,
-        event.occurredAt,
-      )
-      .run();
-    return (res.meta?.changes ?? 0) > 0;
-  }
-
-  const key = `${event.provider}:${event.eventId}`;
+function claimLocalSeenEvent(key: string): boolean {
   if (localSeenEvents.has(key)) {
     return false;
   }
   localSeenEvents.add(key);
+  while (localSeenEvents.size > LOCAL_FALLBACK_DEDUP_LIMIT) {
+    const oldest = localSeenEvents.values().next().value;
+    if (oldest === undefined) break;
+    localSeenEvents.delete(oldest);
+  }
   return true;
 }
 
-async function applyVerifiedPaymentEvent(
-  event: NormalizedWebhookEvent,
-  env: WorkerEnv,
-): Promise<void> {
-  const claimed = await claimIdempotentWebhookEvent(event, env);
-  if (!claimed) {
-    console.info(
-      JSON.stringify({
-        deduplicated: true,
-        provider: event.provider,
-        eventId: event.eventId,
-        type: event.type,
-      }),
-    );
-    return;
+function errorChainText(error: unknown): string {
+  const parts: string[] = [];
+  let current: unknown = error;
+  for (let depth = 0; depth < 6 && current !== undefined && current !== null; depth += 1) {
+    if (typeof current === "string") {
+      parts.push(current);
+      break;
+    }
+    if (typeof current === "object") {
+      const record = current as { code?: unknown; message?: unknown; cause?: unknown };
+      if (typeof record.code === "string") parts.push(record.code);
+      if (typeof record.message === "string") parts.push(record.message);
+      current = record.cause;
+      continue;
+    }
+    break;
   }
+  return parts.join(" ");
+}
 
-  // Downstream ledger mutations run ONLY after atomic `(event.provider, event.eventId)` claim succeeds.
+function isDuplicateWebhookEventError(error: unknown): boolean {
+  const text = errorChainText(error).toLowerCase();
+  if (!text) return false;
+  if (text.includes("unique constraint failed")) return true;
+  if (text.includes("sqlite_constraint_unique")) return true;
+  return (
+    text.includes("sqlite_constraint") &&
+    text.includes("paykeel_webhook_events") &&
+    text.includes("provider")
+  );
+}
+
+function logDeduplicatedEvent(event: NormalizedWebhookEvent): void {
+  console.info(
+    JSON.stringify({
+      deduplicated: true,
+      provider: event.provider,
+      eventId: event.eventId,
+      type: event.type,
+    }),
+  );
+}
+
+function logAppliedEvent(event: NormalizedWebhookEvent): void {
   console.info(
     JSON.stringify({
       deduplicated: false,
@@ -257,6 +287,62 @@ async function applyVerifiedPaymentEvent(
       metadata: event.metadata,
     }),
   );
+}
+
+async function applyVerifiedPaymentEvent(
+  event: NormalizedWebhookEvent,
+  env: WorkerEnv,
+): Promise<void> {
+  if (env.DB) {
+    const eventStatement = env.DB.prepare(
+      `INSERT INTO paykeel_webhook_events
+        (provider, event_id, event_type, order_id, refund_id, amount, currency, occurred_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).bind(
+      event.provider,
+      event.eventId,
+      event.type,
+      event.orderId ?? null,
+      event.refundId ?? null,
+      event.amount ?? null,
+      event.currency ?? null,
+      event.occurredAt,
+    );
+    const ledgerStatement = env.DB.prepare(
+      `INSERT INTO paykeel_ledger_entries
+        (provider, event_id, event_type, order_id, refund_id, amount, currency, occurred_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).bind(
+      event.provider,
+      event.eventId,
+      event.type,
+      event.orderId ?? null,
+      event.refundId ?? null,
+      event.amount ?? null,
+      event.currency ?? null,
+      event.occurredAt,
+    );
+
+    try {
+      // Single SQLite transaction: either BOTH the webhook claim and ledger entry commit,
+      // or the batch rolls back entirely so provider retries can process the event again.
+      await env.DB.batch([eventStatement, ledgerStatement]);
+    } catch (error) {
+      if (isDuplicateWebhookEventError(error)) {
+        logDeduplicatedEvent(event);
+        return;
+      }
+      throw error;
+    }
+  } else {
+    const key = `${event.provider}:${event.eventId}`;
+    if (!claimLocalSeenEvent(key)) {
+      logDeduplicatedEvent(event);
+      return;
+    }
+  }
+
+  logAppliedEvent(event);
 }
 
 const app = new Hono<{ Bindings: WorkerEnv }>();
@@ -293,28 +379,93 @@ function webhookInternalErrorResponse(channel: ChannelName): Response {
   );
 }
 
-async function readJsonObject<T extends Record<string, unknown>>(
+const ChannelSchema = v.picklist(["stripe", "creem", "alipay", "wechat"] as const);
+
+const CheckoutBodySchema = v.pipe(
+  v.object({
+    channel: ChannelSchema,
+    orderId: v.pipe(v.string(), v.trim(), v.minLength(1)),
+    amount: v.optional(v.number()),
+    currency: v.optional(v.string()),
+    subject: v.optional(v.string()),
+    productId: v.optional(v.string()),
+    paymentType: v.optional(v.picklist(["one_time", "subscription"] as const)),
+    interval: v.optional(v.picklist(["day", "week", "month", "year"] as const)),
+    mode: v.optional(v.picklist(["redirect", "qrcode", "jsapi", "h5"] as const)),
+    customerId: v.optional(v.string()),
+    customerEmail: v.optional(v.string()),
+    notifyUrl: v.optional(v.string()),
+    payerOpenId: v.optional(v.string()),
+    clientIp: v.optional(v.string()),
+    metadata: v.optional(v.record(v.string(), v.string())),
+  }),
+  v.check(
+    (input) => (input.amount === undefined) === (input.currency === undefined),
+    "amount and currency must be provided together.",
+  ),
+);
+
+const CloseOrderBodySchema = v.object({
+  orderId: v.optional(v.string()),
+  providerOrderId: v.optional(v.string()),
+});
+
+const RefundBodySchema = v.object({
+  channel: ChannelSchema,
+  orderId: v.optional(v.string()),
+  providerOrderId: v.optional(v.string()),
+  refundId: v.pipe(v.string(), v.trim(), v.minLength(1)),
+  amount: v.number(),
+  currency: v.pipe(v.string(), v.trim(), v.minLength(1)),
+  totalOrderAmount: v.optional(v.number()),
+  reason: v.optional(v.string()),
+});
+
+const CancelSubscriptionBodySchema = v.object({
+  cancelAtPeriodEnd: v.optional(v.boolean()),
+});
+
+const PortalBodySchema = v.object({
+  channel: ChannelSchema,
+  customerId: v.pipe(v.string(), v.trim(), v.minLength(1)),
+  returnUrl: v.optional(v.string()),
+});
+
+async function readJsonBody<TOutput>(
   req: { text(): Promise<string> },
+  schema: v.GenericSchema<unknown, TOutput>,
   allowEmpty = false,
-): Promise<T> {
+): Promise<TOutput> {
   const raw = await req.text();
-  if (!raw.trim()) {
-    if (allowEmpty) {
-      return {} as T;
+  let parsed: unknown = {};
+  if (raw.trim()) {
+    try {
+      parsed = JSON.parse(raw);
+    } catch (cause) {
+      throw new PaymentError({
+        code: "validation",
+        provider: "worker",
+        message: "Request body is not valid JSON.",
+        cause,
+      });
     }
+  } else if (!allowEmpty) {
     throw new PaymentError({
       code: "validation",
+      provider: "worker",
       message: "Request body must be a JSON object.",
     });
   }
-  const parsed: unknown = JSON.parse(raw);
-  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+  const result = v.safeParse(schema, parsed);
+  if (!result.success) {
+    const issue = result.issues[0];
     throw new PaymentError({
       code: "validation",
-      message: "Request body must be a JSON object.",
+      provider: "worker",
+      message: `Invalid request body${issue?.message ? `: ${issue.message}` : "."}`,
     });
   }
-  return parsed as T;
+  return result.output;
 }
 
 // 1. Unified Webhook routes: POST /api/webhooks/pay/:channel
@@ -400,31 +551,8 @@ app.use("/api/portal", requireBearerAuth);
 
 // 3. Create checkout session: POST /api/checkout
 app.post("/api/checkout", async (c) => {
-  const body = await readJsonObject<{
-    channel?: string;
-    orderId?: string;
-    amount?: number;
-    currency?: string;
-    subject?: string;
-    productId?: string;
-    paymentType?: PaymentIntentType;
-    interval?: BillingInterval;
-    mode?: CheckoutMode;
-    customerId?: string;
-    customerEmail?: string;
-    notifyUrl?: string;
-    payerOpenId?: string;
-    clientIp?: string;
-    metadata?: Record<string, string>;
-  }>(c.req);
-
-  if (!isChannelName(body.channel)) {
-    return c.json({ code: "validation", message: "Unsupported payment channel." }, 400);
-  }
-  const orderId = trimString(body.orderId);
-  if (!orderId) {
-    return c.json({ code: "validation", message: "orderId is required." }, 400);
-  }
+  const body = await readJsonBody(c.req, CheckoutBodySchema);
+  const orderId = body.orderId;
 
   const provider = resolveProvider(body.channel, c.env);
   const publicOrigin = requireEnv(c.env.PUBLIC_ORIGIN, "PUBLIC_ORIGIN", body.channel).replace(
@@ -432,8 +560,8 @@ app.post("/api/checkout", async (c) => {
     "",
   );
   const money =
-    body.amount !== undefined || body.currency !== undefined
-      ? { amount: body.amount as number, currency: body.currency as string }
+    body.amount !== undefined && body.currency !== undefined
+      ? { amount: body.amount, currency: body.currency }
       : undefined;
 
   const session = await provider.createCheckout({
@@ -477,7 +605,7 @@ app.post("/api/orders/:channel/close", async (c) => {
   if (!isChannelName(channel)) {
     return c.json({ code: "validation", message: "Unsupported payment channel." }, 400);
   }
-  const body = await readJsonObject<{ orderId?: string; providerOrderId?: string }>(c.req);
+  const body = await readJsonBody(c.req, CloseOrderBodySchema);
   const provider = resolveProvider(channel, c.env);
   const result = await provider.closeOrder({
     orderId: body.orderId,
@@ -488,33 +616,13 @@ app.post("/api/orders/:channel/close", async (c) => {
 
 // 6. Create refund: POST /api/refunds
 app.post("/api/refunds", async (c) => {
-  const body = await readJsonObject<{
-    channel?: string;
-    orderId?: string;
-    providerOrderId?: string;
-    refundId?: string;
-    amount?: number;
-    currency?: string;
-    totalOrderAmount?: number;
-    reason?: string;
-  }>(c.req);
-  if (!isChannelName(body.channel)) {
-    return c.json({ code: "validation", message: "Unsupported payment channel." }, 400);
-  }
-  const refundId = trimString(body.refundId);
-  const currency = trimString(body.currency);
-  if (!refundId || body.amount === undefined || !currency) {
-    return c.json(
-      { code: "validation", message: "refundId, amount, and currency are required." },
-      400,
-    );
-  }
+  const body = await readJsonBody(c.req, RefundBodySchema);
   const provider = resolveProvider(body.channel, c.env);
   const result = await provider.refund({
     orderId: body.orderId,
     providerOrderId: body.providerOrderId,
-    refundId,
-    money: { amount: body.amount, currency },
+    refundId: body.refundId,
+    money: { amount: body.amount, currency: body.currency },
     totalOrderAmount: body.totalOrderAmount,
     reason: body.reason,
   });
@@ -556,13 +664,7 @@ app.post("/api/subscriptions/:channel/:subscriptionId/cancel", async (c) => {
   if (!isChannelName(channel)) {
     return c.json({ code: "validation", message: "Unsupported payment channel." }, 400);
   }
-  const body = await readJsonObject<{ cancelAtPeriodEnd?: unknown }>(c.req, true);
-  if (body.cancelAtPeriodEnd !== undefined && typeof body.cancelAtPeriodEnd !== "boolean") {
-    return c.json(
-      { code: "validation", message: "cancelAtPeriodEnd must be a boolean when provided." },
-      400,
-    );
-  }
+  const body = await readJsonBody(c.req, CancelSubscriptionBodySchema, true);
   const provider = resolveProvider(channel, c.env);
   const subscription = await provider.cancelSubscription({
     subscriptionId: c.req.param("subscriptionId"),
@@ -573,22 +675,11 @@ app.post("/api/subscriptions/:channel/:subscriptionId/cancel", async (c) => {
 
 // 10. Create self-serve customer billing portal session: POST /api/portal
 app.post("/api/portal", async (c) => {
-  const body = await readJsonObject<{
-    channel?: string;
-    customerId?: string;
-    returnUrl?: string;
-  }>(c.req);
-  if (!isChannelName(body.channel)) {
-    return c.json({ code: "validation", message: "Unsupported payment channel." }, 400);
-  }
-  const customerId = trimString(body.customerId);
-  if (!customerId) {
-    return c.json({ code: "validation", message: "customerId is required." }, 400);
-  }
+  const body = await readJsonBody(c.req, PortalBodySchema);
   const provider = resolveProvider(body.channel, c.env);
   const publicOrigin = c.env.PUBLIC_ORIGIN?.trim().replace(/\/+$/, "");
   const portal = await provider.createPortalSession({
-    customerId,
+    customerId: body.customerId,
     returnUrl: trimString(body.returnUrl) ?? (publicOrigin ? `${publicOrigin}/billing` : undefined),
   });
   return c.json(portal, 201);
@@ -601,6 +692,7 @@ app.onError((error, c) => {
         code: error.code,
         provider: error.provider,
         isWriteUnknown: error.isWriteUnknown,
+        ...(error.requestId ? { requestId: error.requestId } : {}),
         message: error.message,
       },
       mapPaymentErrorStatus(error),
