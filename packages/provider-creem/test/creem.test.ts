@@ -60,7 +60,7 @@ describe("@paykeel/provider-creem", () => {
       expect(init?.method).toBe("POST");
       const headers = new Headers(init?.headers);
       expect(headers.get("x-api-key")).toBe(TEST_KEY);
-      expect(headers.get("Idempotency-Key")).toBe("paykeel:checkout:ord_creem_1");
+      expect(headers.get("Idempotency-Key")).toBeNull();
 
       const body = JSON.parse(String(init?.body));
       expect(body.product_id).toBe("prod_pro_monthly");
@@ -714,7 +714,7 @@ describe("@paykeel/provider-creem", () => {
 
     const unknownEvt = JSON.stringify({
       id: "evt_unknown",
-      eventType: "dispute.created",
+      eventType: "unknown.event",
       object: { id: "dp_1", mode: "test" },
     });
     await expect(
@@ -882,5 +882,285 @@ describe("@paykeel/provider-creem", () => {
     await expect(
       creemMissingSubId.cancelSubscription({ subscriptionId: "sub_no_id" }),
     ).rejects.toMatchObject({ code: "provider_error", provider: "creem" });
+  });
+
+  it("supports providerOptions/quantity, rejects unknown key prefixes, validates getOrder prefixes, propagates requestId, and enforces webhook replay windows and dispute events", async () => {
+    // Unknown API key prefix must not silently default to live
+    expect(() =>
+      createCreemProvider({ apiKey: "mystery_key_123", webhookSecret: WEBHOOK_SECRET }),
+    ).toThrowError(expect.objectContaining({ code: "validation", provider: "creem" }));
+    const customKeyCreem = createCreemProvider({
+      apiKey: "mystery_key_123",
+      webhookSecret: WEBHOOK_SECRET,
+      mode: "test",
+    });
+    expect(customKeyCreem.name).toBe("creem");
+
+    let capturedCheckout: { body: Record<string, unknown>; headers: Headers } | undefined;
+    const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      const headers = new Headers(init?.headers);
+      if (url.endsWith("/v1/checkouts")) {
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        capturedCheckout = { body, headers };
+        if (body.request_id === "ord_err") {
+          return new Response(
+            JSON.stringify({
+              message: "bad checkout request",
+              trace_secret: "SECRET_RAW_VALUE",
+            }),
+            {
+              status: 400,
+              headers: { "Content-Type": "application/json", "request-id": "req_creem_err" },
+            },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            id: "chk_opt_1",
+            mode: "test",
+            checkout_url: `${LOCAL_BASE}/creem/chk_opt_1`,
+          }),
+          {
+            status: 200,
+            headers: { "Content-Type": "application/json", "request-id": "req_creem_1" },
+          },
+        );
+      }
+      if (url.includes("/v1/checkouts?checkout_id=ch_pending_1")) {
+        return new Response(
+          JSON.stringify({
+            id: "ch_pending_1",
+            mode: "test",
+            status: "pending",
+            request_id: "ord_pending",
+            customer: "cust_pending",
+            product: "prod_string_id",
+            metadata: { order_id: "ord_pending" },
+          }),
+          {
+            status: 200,
+            headers: { "Content-Type": "application/json", "x-request-id": "req_pending_1" },
+          },
+        );
+      }
+      if (url.includes("/v1/checkouts?checkout_id=ch_price_1")) {
+        return new Response(
+          JSON.stringify({
+            id: "ch_price_1",
+            mode: "test",
+            status: "completed",
+            request_id: "ord_price",
+            product: { id: "prod_price", price: 500, currency: "eur" },
+            units: 3,
+            order: { updated_at: "2026-12-18T10:00:00.000Z" },
+            metadata: { order_id: "ord_price" },
+          }),
+          {
+            status: 200,
+            headers: { "Content-Type": "application/json", "request-id": "req_price_1" },
+          },
+        );
+      }
+      throw new Error(`Unexpected Creem URL: ${url}`);
+    });
+
+    const creem = createCreemProvider({
+      apiKey: "mystery_key_123",
+      webhookSecret: WEBHOOK_SECRET,
+      mode: "test",
+      baseUrl: LOCAL_BASE,
+      fetch: fetchMock,
+    });
+
+    // providerOptions / quantity validation
+    await expect(
+      creem.createCheckout({
+        orderId: "ord_bad_opt",
+        productId: "prod_1",
+        providerOptions: { creem: { foo: "bar" } as unknown as { discountCode?: string } },
+      }),
+    ).rejects.toMatchObject({ code: "validation", provider: "creem" });
+    await expect(
+      creem.createCheckout({
+        orderId: "ord_blank_discount",
+        productId: "prod_1",
+        providerOptions: { creem: { discountCode: "   " } },
+      }),
+    ).rejects.toMatchObject({ code: "validation", provider: "creem" });
+    await expect(
+      creem.createCheckout({
+        orderId: "ord_wrong_opt",
+        productId: "prod_1",
+        providerOptions: { stripe: { locale: "zh" } },
+      }),
+    ).rejects.toMatchObject({ code: "validation", provider: "creem" });
+    await expect(
+      creem.createCheckout({ orderId: "ord_qty_zero", productId: "prod_1", quantity: 0 }),
+    ).rejects.toMatchObject({ code: "validation", provider: "creem" });
+    await expect(
+      creem.createCheckout({ orderId: "ord_qty_float", productId: "prod_1", quantity: 1.5 }),
+    ).rejects.toMatchObject({ code: "validation", provider: "creem" });
+
+    // Successful checkout maps quantity -> units, discountCode -> discount_code, and exposes requestId
+    const session = await creem.createCheckout({
+      orderId: "ord_opt_1",
+      productId: "prod_opt_1",
+      quantity: 3,
+      providerOptions: { creem: { discountCode: " SAVE10 " } },
+    });
+    expect(session.requestId).toBe("req_creem_1");
+    expect(capturedCheckout?.body.units).toBe(3);
+    expect(capturedCheckout?.body.discount_code).toBe("SAVE10");
+    expect(capturedCheckout?.body.request_id).toBe("ord_opt_1");
+    expect(capturedCheckout?.headers.get("Idempotency-Key")).toBeNull();
+
+    // Error responses keep requestId and toJSON() excludes raw upstream body
+    let checkoutErr: unknown;
+    try {
+      await creem.createCheckout({ orderId: "ord_err", productId: "prod_1" });
+    } catch (err) {
+      checkoutErr = err;
+    }
+    expect(checkoutErr).toMatchObject({
+      code: "validation",
+      provider: "creem",
+      requestId: "req_creem_err",
+    });
+    expect(JSON.stringify(checkoutErr)).not.toContain("SECRET_RAW_VALUE");
+    expect((checkoutErr as { raw?: unknown }).raw).toEqual({
+      message: "bad checkout request",
+      trace_secret: "SECRET_RAW_VALUE",
+    });
+
+    // getOrder rejects Creem order IDs (ord_) and unknown prefixes with clear validation errors
+    await expect(creem.getOrder({ providerOrderId: "ord_123" })).rejects.toMatchObject({
+      code: "validation",
+      provider: "creem",
+    });
+    await expect(creem.getOrder({ providerOrderId: "txn_123" })).rejects.toMatchObject({
+      code: "validation",
+      provider: "creem",
+    });
+    await expect(creem.getOrder({ providerOrderId: "   " })).rejects.toMatchObject({
+      code: "validation",
+      provider: "creem",
+    });
+
+    // Pending checkout uses documented placeholder money and exposes requestId
+    const pending = await creem.getOrder({
+      providerOrderId: "ch_pending_1",
+      orderId: "ord_fallback",
+    });
+    expect(pending.status).toBe("pending");
+    expect(pending.money).toEqual({ amount: 0, currency: "USD" });
+    expect(pending.requestId).toBe("req_pending_1");
+
+    // ch_ prefix accepted; completed order derives amount/currency from product price * units
+    const priced = await creem.getOrder({ providerOrderId: "ch_price_1" });
+    expect(priced.status).toBe("succeeded");
+    expect(priced.money).toEqual({ amount: 1500, currency: "EUR" });
+    expect(priced.paidAt).toBe("2026-12-18T10:00:00.000Z");
+    expect(priced.requestId).toBe("req_price_1");
+
+    // Webhook replay window + dispute.created mapping
+    expect(() =>
+      createCreemProvider({
+        apiKey: TEST_KEY,
+        webhookSecret: WEBHOOK_SECRET,
+        webhookToleranceSeconds: -1,
+      }),
+    ).toThrowError(expect.objectContaining({ code: "validation", provider: "creem" }));
+
+    const fixedNow = Date.UTC(2026, 11, 18, 12, 0, 0);
+    const tolerantCreem = createCreemProvider({
+      apiKey: TEST_KEY,
+      webhookSecret: WEBHOOK_SECRET,
+      now: () => fixedNow,
+      webhookToleranceSeconds: 60,
+    });
+    async function signCreem(rawBody: string) {
+      return bytesToHex(await hmacSha256Sign(WEBHOOK_SECRET, rawBody));
+    }
+    const withinBody = JSON.stringify({
+      id: "evt_creem_within",
+      eventType: "checkout.completed",
+      created_at: new Date(fixedNow - 30_000).toISOString(),
+      object: {
+        id: "chk_within",
+        mode: "test",
+        request_id: "ord_within",
+        order: { amount: 2500, currency: "eur", transaction: "tran_within" },
+      },
+    });
+    const withinEvt = await tolerantCreem.verifyAndParseWebhook({
+      headers: { "creem-signature": await signCreem(withinBody) },
+      rawBody: withinBody,
+    });
+    expect(withinEvt.type).toBe("payment.succeeded");
+    expect(withinEvt.orderId).toBe("ord_within");
+
+    const outsideBody = JSON.stringify({
+      id: "evt_creem_outside",
+      eventType: "checkout.completed",
+      created_at: fixedNow - 120_000,
+      object: { id: "chk_outside", mode: "test" },
+    });
+    await expect(
+      tolerantCreem.verifyAndParseWebhook({
+        headers: { "creem-signature": await signCreem(outsideBody) },
+        rawBody: outsideBody,
+      }),
+    ).rejects.toMatchObject({ code: "signature_invalid", provider: "creem" });
+
+    const missingCreatedAt = JSON.stringify({
+      id: "evt_creem_no_time",
+      eventType: "checkout.completed",
+      object: { id: "chk_no_time", mode: "test" },
+    });
+    await expect(
+      tolerantCreem.verifyAndParseWebhook({
+        headers: { "creem-signature": await signCreem(missingCreatedAt) },
+        rawBody: missingCreatedAt,
+      }),
+    ).rejects.toMatchObject({ code: "signature_invalid", provider: "creem" });
+
+    const malformedCreatedAt = JSON.stringify({
+      id: "evt_creem_bad_time",
+      eventType: "checkout.completed",
+      created_at: "not-a-timestamp",
+      object: { id: "chk_bad_time", mode: "test" },
+    });
+    await expect(
+      tolerantCreem.verifyAndParseWebhook({
+        headers: { "creem-signature": await signCreem(malformedCreatedAt) },
+        rawBody: malformedCreatedAt,
+      }),
+    ).rejects.toMatchObject({ code: "signature_invalid", provider: "creem" });
+
+    const disputeBody = JSON.stringify({
+      id: "evt_creem_dispute",
+      eventType: "dispute.created",
+      created_at: fixedNow,
+      object: {
+        id: "dp_1",
+        mode: "test",
+        metadata: { order_id: "ord_dispute" },
+      },
+    });
+    const disputeEvt = await tolerantCreem.verifyAndParseWebhook({
+      headers: { "creem-signature": await signCreem(disputeBody) },
+      rawBody: disputeBody,
+    });
+    expect(disputeEvt).toMatchObject({
+      eventId: "evt_creem_dispute",
+      provider: "creem",
+      type: "dispute.created",
+      orderId: "ord_dispute",
+      providerOrderId: "dp_1",
+    });
+    expect(disputeEvt.subscriptionId).toBeUndefined();
+    expect(disputeEvt.amount).toBeUndefined();
+    expect(disputeEvt.currency).toBeUndefined();
   });
 });

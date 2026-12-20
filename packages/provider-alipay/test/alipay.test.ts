@@ -1075,4 +1075,281 @@ PQvNrbw+IJlaIIu70+1fwUKhpWVxydsFjAEXIfdXQSo=
       }),
     ).rejects.toMatchObject({ code: "validation", provider: "alipay" });
   });
+
+  it("supports providerOptions/quantity, propagates Alipay-Trace-Id, handles fund_change=N, and validates notify_time replay windows", async () => {
+    const appKeys = await generateRsa2048PemPair();
+    const platformKeys = await generateRsa2048PemPair();
+    let capturedPrecreate: Record<string, unknown> | undefined;
+    let capturedRefund: Record<string, unknown> | undefined;
+
+    const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const path = new URL(String(input)).pathname;
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+      if (path.endsWith("/precreate")) {
+        capturedPrecreate = body;
+        return new Response(
+          JSON.stringify({ out_trade_no: "ord_opt_qr", qr_code: "https://qr.test/ord_opt_qr" }),
+          {
+            status: 200,
+            headers: { "Content-Type": "application/json", "Alipay-Trace-Id": " trace_precreate " },
+          },
+        );
+      }
+      if (path.endsWith("/refund")) {
+        capturedRefund = body;
+        const requestNo = String(body.out_request_no);
+        if (requestNo === "ref_fund_n_no_gmt") {
+          return new Response(JSON.stringify({ trade_no: "2026_opt", fund_change: "N" }), {
+            status: 200,
+            headers: { "Content-Type": "application/json", "alipay-trace-id": "trace_ref_n" },
+          });
+        }
+        if (requestNo === "ref_fund_n_with_gmt") {
+          return new Response(
+            JSON.stringify({
+              trade_no: "2026_opt",
+              fund_change: "N",
+              gmt_refund_pay: "2026-06-15 12:30:00",
+            }),
+            {
+              status: 200,
+              headers: { "Content-Type": "application/json", "alipay-trace-id": "trace_ref_gmt" },
+            },
+          );
+        }
+        return new Response(JSON.stringify({ trade_no: "2026_opt", refund_fee: "10.00" }), {
+          status: 200,
+          headers: { "Content-Type": "application/json", "alipay-trace-id": "trace_ref_none" },
+        });
+      }
+      if (path.endsWith("/close")) {
+        return new Response(
+          JSON.stringify({
+            code: "ACQ.TRADE_NOT_EXIST",
+            message: "trade missing",
+            upstream_detail: "secret_raw_payload",
+          }),
+          {
+            status: 404,
+            headers: { "Content-Type": "application/json", "alipay-trace-id": "trace_err_close" },
+          },
+        );
+      }
+      throw new Error(`Unexpected Alipay path: ${path}`);
+    });
+
+    const alipay = createAlipayProvider({
+      appId: APP_ID,
+      privateKey: appKeys.privateKeyPem,
+      alipayPublicKey: platformKeys.publicKeyPem,
+      fetch: fetchMock,
+      now: () => FIXED_NOW_MS,
+      nonce: () => FIXED_NONCE,
+      webhookToleranceSeconds: 60,
+    });
+
+    // Invalid webhookToleranceSeconds config
+    expect(() =>
+      createAlipayProvider({
+        appId: APP_ID,
+        privateKey: appKeys.privateKeyPem,
+        alipayPublicKey: platformKeys.publicKeyPem,
+        webhookToleranceSeconds: -1,
+      }),
+    ).toThrowError(expect.objectContaining({ code: "validation", provider: "alipay" }));
+
+    // Quantity > 1 and invalid providerOptions are rejected
+    await expect(
+      alipay.createCheckout({
+        orderId: "ord_qty_bad",
+        money: { amount: 100, currency: "CNY" },
+        subject: "S",
+        quantity: 2,
+      }),
+    ).rejects.toMatchObject({ code: "validation", provider: "alipay" });
+    await expect(
+      alipay.createCheckout({
+        orderId: "ord_qty_zero",
+        money: { amount: 100, currency: "CNY" },
+        subject: "S",
+        quantity: 0,
+      }),
+    ).rejects.toMatchObject({ code: "validation", provider: "alipay" });
+    await expect(
+      alipay.createCheckout({
+        orderId: "ord_bad_opt",
+        money: { amount: 100, currency: "CNY" },
+        subject: "S",
+        providerOptions: { alipay: { foo: "bar" } as unknown as { target?: "page" } },
+      }),
+    ).rejects.toMatchObject({ code: "validation", provider: "alipay" });
+    await expect(
+      alipay.createCheckout({
+        orderId: "ord_bad_target",
+        money: { amount: 100, currency: "CNY" },
+        subject: "S",
+        mode: "redirect",
+        providerOptions: { alipay: { target: "app" as unknown as "page" } },
+      }),
+    ).rejects.toMatchObject({ code: "validation", provider: "alipay" });
+    await expect(
+      alipay.createCheckout({
+        orderId: "ord_bad_channels",
+        money: { amount: 100, currency: "CNY" },
+        subject: "S",
+        providerOptions: { alipay: { disablePayChannels: "   " } },
+      }),
+    ).rejects.toMatchObject({ code: "validation", provider: "alipay" });
+    await expect(
+      alipay.createCheckout({
+        orderId: "ord_wrong_provider_opt",
+        money: { amount: 100, currency: "CNY" },
+        subject: "S",
+        providerOptions: { wechat: { h5Info: { type: "iOS" } } },
+      }),
+    ).rejects.toMatchObject({ code: "validation", provider: "alipay" });
+
+    // QR checkout: typed disablePayChannels + deprecated metadata.alipay_target stripped from passback
+    const qrSession = await alipay.createCheckout({
+      orderId: "ord_opt_qr",
+      money: { amount: 100, currency: "CNY" },
+      subject: "S",
+      quantity: 1,
+      providerOptions: { alipay: { disablePayChannels: " pcredit,debit ", target: "page" } },
+      metadata: { alipay_target: "wap", userId: "u_1" },
+    });
+    expect(qrSession.requestId).toBe("trace_precreate");
+    expect(capturedPrecreate?.disable_pay_channels).toBe("pcredit,debit");
+    expect(capturedPrecreate?.passback_params).toBe(
+      encodeURIComponent(JSON.stringify({ userId: "u_1" })),
+    );
+    expect(String(capturedPrecreate?.passback_params)).not.toContain("alipay_target");
+
+    // Redirect: typed providerOptions.alipay.target wins over deprecated metadata key; passback stripped
+    const typedRedirect = await alipay.createCheckout({
+      orderId: "ord_opt_redir",
+      money: { amount: 100, currency: "CNY" },
+      subject: "S",
+      mode: "redirect",
+      successUrl: `${LOCAL_BASE}/return`,
+      cancelUrl: `${LOCAL_BASE}/cancel`,
+      providerOptions: { alipay: { target: "wap", disablePayChannels: "credit" } },
+      metadata: { alipay_target: "page", plan: "pro" },
+    });
+    const typedUrl = new URL(typedRedirect.checkoutUrl ?? "https://invalid.test");
+    expect(typedUrl.searchParams.get("method")).toBe("alipay.trade.wap.pay");
+    const typedBiz = JSON.parse(typedUrl.searchParams.get("biz_content") ?? "{}");
+    expect(typedBiz.disable_pay_channels).toBe("credit");
+    expect(typedBiz.quit_url).toBe(`${LOCAL_BASE}/cancel`);
+    expect(typedBiz.passback_params).toBe(encodeURIComponent(JSON.stringify({ plan: "pro" })));
+
+    const legacyRedirect = await alipay.createCheckout({
+      orderId: "ord_legacy_redir",
+      money: { amount: 100, currency: "CNY" },
+      subject: "S",
+      mode: "redirect",
+      metadata: { alipay_target: "wap", plan: "legacy" },
+    });
+    const legacyUrl = new URL(legacyRedirect.checkoutUrl ?? "https://invalid.test");
+    expect(legacyUrl.searchParams.get("method")).toBe("alipay.trade.wap.pay");
+    const legacyBiz = JSON.parse(legacyUrl.searchParams.get("biz_content") ?? "{}");
+    expect(legacyBiz.passback_params).toBe(encodeURIComponent(JSON.stringify({ plan: "legacy" })));
+
+    // fund_change="N" is only succeeded with gmt_refund_pay; otherwise pending
+    const pendingNoGmt = await alipay.refund({
+      refundId: "ref_fund_n_no_gmt",
+      orderId: "ord_ref",
+      money: { amount: 100, currency: "CNY" },
+    });
+    expect(pendingNoGmt.status).toBe("pending");
+    expect(pendingNoGmt.requestId).toBe("trace_ref_n");
+    expect(capturedRefund?.out_request_no).toBe("ref_fund_n_no_gmt");
+
+    const succeededWithGmt = await alipay.refund({
+      refundId: "ref_fund_n_with_gmt",
+      orderId: "ord_ref",
+      money: { amount: 100, currency: "CNY" },
+    });
+    expect(succeededWithGmt.status).toBe("succeeded");
+    expect(succeededWithGmt.requestId).toBe("trace_ref_gmt");
+
+    const pendingNoFundChange = await alipay.refund({
+      refundId: "ref_fund_none",
+      orderId: "ord_ref",
+      money: { amount: 100, currency: "CNY" },
+    });
+    expect(pendingNoFundChange.status).toBe("pending");
+    expect(pendingNoFundChange.requestId).toBe("trace_ref_none");
+
+    // Error response carries requestId and toJSON() omits raw body
+    let closeErr: unknown;
+    try {
+      await alipay.closeOrder({ orderId: "ord_missing" });
+    } catch (err) {
+      closeErr = err;
+    }
+    expect(closeErr).toMatchObject({
+      code: "not_found",
+      provider: "alipay",
+      providerCode: "ACQ.TRADE_NOT_EXIST",
+      requestId: "trace_err_close",
+    });
+    expect(JSON.stringify(closeErr)).not.toContain("secret_raw_payload");
+    expect((closeErr as { raw?: unknown }).raw).toEqual({
+      code: "ACQ.TRADE_NOT_EXIST",
+      message: "trade missing",
+      upstream_detail: "secret_raw_payload",
+    });
+
+    // Webhook replay tolerance based on signed notify_time (UTC+8)
+    async function signedNotify(params: Record<string, string>): Promise<string> {
+      const canonical = Object.entries(params)
+        .filter(([k, v]) => k !== "sign" && k !== "sign_type" && v.length > 0)
+        .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+        .map(([k, v]) => `${k}=${v}`)
+        .join("&");
+      const signature = await rsaSignSha256(platformKeys.privateKeyPem, canonical);
+      return new URLSearchParams({ ...params, sign: signature }).toString();
+    }
+    const baseNotify: Record<string, string> = {
+      app_id: APP_ID,
+      notify_id: "n_replay_1",
+      out_trade_no: "ord_replay",
+      trade_no: "2026_replay",
+      trade_status: "TRADE_SUCCESS",
+      total_amount: "1.00",
+      gmt_payment: "2026-06-15 12:30:00",
+      notify_time: "2026-06-15 12:30:30",
+      sign_type: "RSA2",
+    };
+    const withinWindow = await alipay.verifyAndParseWebhook({
+      headers: {},
+      rawBody: await signedNotify(baseNotify),
+    });
+    expect(withinWindow.type).toBe("payment.succeeded");
+
+    const outsideWindow = await signedNotify({
+      ...baseNotify,
+      notify_id: "n_replay_2",
+      notify_time: "2026-06-15 12:20:00",
+    });
+    await expect(
+      alipay.verifyAndParseWebhook({ headers: {}, rawBody: outsideWindow }),
+    ).rejects.toMatchObject({ code: "signature_invalid", provider: "alipay" });
+
+    const missingTime = { ...baseNotify, notify_id: "n_replay_3" };
+    delete (missingTime as Record<string, string>).notify_time;
+    await expect(
+      alipay.verifyAndParseWebhook({ headers: {}, rawBody: await signedNotify(missingTime) }),
+    ).rejects.toMatchObject({ code: "signature_invalid", provider: "alipay" });
+
+    const malformedTime = await signedNotify({
+      ...baseNotify,
+      notify_id: "n_replay_4",
+      notify_time: "not-a-cst-time",
+    });
+    await expect(
+      alipay.verifyAndParseWebhook({ headers: {}, rawBody: malformedTime }),
+    ).rejects.toMatchObject({ code: "signature_invalid", provider: "alipay" });
+  });
 });

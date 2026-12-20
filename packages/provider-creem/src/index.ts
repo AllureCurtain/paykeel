@@ -30,7 +30,10 @@ import {
 import {
   asNumber,
   asString,
+  assertAllowedProviderOptionKeys,
   attachProviderMaxWebhookBodyBytes,
+  createCryptoKeyStore,
+  getProviderOptionsEntry,
   isRecord,
   type JsonRecord,
   normalizeBaseUrl,
@@ -42,7 +45,9 @@ import {
   validateBillingInterval,
   validateMaxBodyBytes,
   validatePaymentType,
+  validateQuantity,
   validateTimeoutMs,
+  validateWebhookToleranceSeconds,
 } from "@paykeel/core/internal";
 import {
   assertCreemMode,
@@ -77,6 +82,11 @@ export interface CreemProviderConfig {
   mode?: CreemMode;
   /** Custom API base URL override. */
   baseUrl?: string;
+  /**
+   * Optional replay tolerance window in seconds for signed webhook `created_at`.
+   * Defaults to `0` (disabled) to tolerate legitimate delayed retries.
+   */
+  webhookToleranceSeconds?: number;
   /** Maximum allowed raw webhook payload size in bytes (`0` disables limit). Defaults to `1048576` (1 MiB). */
   maxWebhookBodyBytes?: number;
   /** Request timeout in milliseconds. Defaults to `15000`. */
@@ -115,17 +125,23 @@ export function createCreemProvider(config: CreemProviderConfig): PaymentProvide
     CREEM_PROVIDER_NAME,
   );
   const maxWebhookBodyBytes = validateMaxBodyBytes(config.maxWebhookBodyBytes, CREEM_PROVIDER_NAME);
+  const webhookToleranceSeconds = validateWebhookToleranceSeconds(
+    config.webhookToleranceSeconds,
+    CREEM_PROVIDER_NAME,
+    0,
+  );
   const timeoutMs = validateTimeoutMs(config.timeoutMs, CREEM_PROVIDER_NAME);
   const fetchImpl = config.fetch;
   const nowFn = config.now ?? (() => Date.now());
+  // Per-provider-instance lazy WebCrypto key cache.
+  const cryptoStore = createCryptoKeyStore();
 
   async function requestCreem(options: {
     method: "GET" | "POST" | "DELETE";
     path: string;
     operation: "read" | "write";
     body?: Record<string, unknown>;
-    idempotencyKey?: string;
-  }): Promise<JsonRecord> {
+  }): Promise<{ data: JsonRecord; requestId?: string }> {
     const headers: Record<string, string> = {
       "x-api-key": apiKey,
       Accept: "application/json",
@@ -135,9 +151,6 @@ export function createCreemProvider(config: CreemProviderConfig): PaymentProvide
     if (options.body !== undefined) {
       headers["Content-Type"] = "application/json";
       body = JSON.stringify(options.body);
-    }
-    if (options.idempotencyKey) {
-      headers["Idempotency-Key"] = options.idempotencyKey;
     }
 
     const response = await edgeFetchRaw({
@@ -150,6 +163,7 @@ export function createCreemProvider(config: CreemProviderConfig): PaymentProvide
       provider: CREEM_PROVIDER_NAME,
       fetch: fetchImpl,
     });
+    const requestId = response.requestId;
 
     let parsed: JsonRecord;
     try {
@@ -160,6 +174,7 @@ export function createCreemProvider(config: CreemProviderConfig): PaymentProvide
         code: mapHttpStatusToErrorCode(response.status),
         provider: CREEM_PROVIDER_NAME,
         statusCode: response.status,
+        requestId,
         message: `Creem returned a non-JSON response (HTTP ${response.status}).`,
         raw: response.rawText,
       });
@@ -180,13 +195,14 @@ export function createCreemProvider(config: CreemProviderConfig): PaymentProvide
         code: mapHttpStatusToErrorCode(response.status),
         provider: CREEM_PROVIDER_NAME,
         statusCode: response.status,
+        requestId,
         message,
         raw: parsed,
       });
     }
 
     assertCreemMode(expectedMode, parsed, options.path);
-    return parsed;
+    return { data: parsed, requestId };
   }
 
   return attachProviderMaxWebhookBodyBytes(
@@ -238,12 +254,36 @@ export function createCreemProvider(config: CreemProviderConfig): PaymentProvide
           ...validatedMetadata,
           order_id: orderId,
         };
+        const quantity = validateQuantity(input.quantity, CREEM_PROVIDER_NAME);
+
+        const creemOptions = getProviderOptionsEntry(
+          input.providerOptions,
+          "creem",
+          CREEM_PROVIDER_NAME,
+        );
+        if (creemOptions) {
+          assertAllowedProviderOptionKeys(
+            creemOptions,
+            ["discountCode"],
+            "creem",
+            CREEM_PROVIDER_NAME,
+          );
+        }
+        const discountCode = trimString(creemOptions?.discountCode);
+        if (creemOptions?.discountCode !== undefined && !discountCode) {
+          throw new PaymentError({
+            code: "validation",
+            provider: CREEM_PROVIDER_NAME,
+            message: "providerOptions.creem.discountCode must be a non-empty string.",
+          });
+        }
 
         const body: Record<string, unknown> = {
           product_id: productId,
           request_id: orderId,
-          units: 1,
+          units: quantity,
           metadata,
+          ...(discountCode ? { discount_code: discountCode } : {}),
         };
 
         const successUrl = trimString(input.successUrl);
@@ -259,12 +299,15 @@ export function createCreemProvider(config: CreemProviderConfig): PaymentProvide
           body.customer = { email: customerEmail };
         }
 
-        const data = await requestCreem({
+        // Creem's `/v1/checkouts` API ties retries through the caller-supplied `request_id`
+        // (mapped to `orderId`) rather than an `Idempotency-Key` header; do not send an
+        // undocumented header. If a create-call times out, reconcile via getOrder/request_id or
+        // accept that a retry may create a new checkout session.
+        const { data, requestId } = await requestCreem({
           method: "POST",
           path: "/v1/checkouts",
           operation: "write",
           body,
-          idempotencyKey: `paykeel:checkout:${orderId}`,
         });
 
         const checkoutId = asString(data.id);
@@ -274,6 +317,7 @@ export function createCreemProvider(config: CreemProviderConfig): PaymentProvide
             code: "provider_error",
             provider: CREEM_PROVIDER_NAME,
             message: "Creem checkout response did not include id or checkout_url.",
+            requestId,
             raw: data,
           });
         }
@@ -285,6 +329,7 @@ export function createCreemProvider(config: CreemProviderConfig): PaymentProvide
           mode,
           checkoutUrl,
           expiresAt: toIsoTimestamp(data.expires_at),
+          ...(requestId !== undefined ? { requestId } : {}),
           raw: data,
         };
       },
@@ -301,8 +346,24 @@ export function createCreemProvider(config: CreemProviderConfig): PaymentProvide
         }
         const fallbackOrderId = trimString(input.orderId);
 
+        if (id.startsWith("ord_")) {
+          throw new PaymentError({
+            code: "validation",
+            provider: CREEM_PROVIDER_NAME,
+            message:
+              'Creem order IDs ("ord_...") are not accepted by getOrder(). Pass providerOrderId as checkout_id ("ch_...") or transaction_id ("tran_...").',
+          });
+        }
+        if (!id.startsWith("ch_") && !id.startsWith("chk_") && !id.startsWith("tran_")) {
+          throw new PaymentError({
+            code: "validation",
+            provider: CREEM_PROVIDER_NAME,
+            message: `Unsupported Creem providerOrderId "${id}". Expected checkout_id ("ch_...") or transaction_id ("tran_...").`,
+          });
+        }
+
         if (id.startsWith("tran_")) {
-          const data = await requestCreem({
+          const { data, requestId } = await requestCreem({
             method: "GET",
             path: `/v1/transactions?transaction_id=${encodeURIComponent(id)}`,
             operation: "read",
@@ -353,11 +414,12 @@ export function createCreemProvider(config: CreemProviderConfig): PaymentProvide
             customerId: stringOrId(data.customer),
             subscriptionId: stringOrId(data.subscription),
             metadata,
+            ...(requestId !== undefined ? { requestId } : {}),
             raw: data,
           };
         }
 
-        const data = await requestCreem({
+        const { data, requestId } = await requestCreem({
           method: "GET",
           path: `/v1/checkouts?checkout_id=${encodeURIComponent(id)}`,
           operation: "read",
@@ -377,7 +439,10 @@ export function createCreemProvider(config: CreemProviderConfig): PaymentProvide
         const productPrice = asNumber(productObj?.price);
         const metadata = toStringRecord(data.metadata);
         // Note: Creem's GET /v1/checkouts omits `order` (and returns `product` as an ID string)
-        // while `status === "pending"`, so amount/currency default until the order is completed.
+        // while `status === "pending"`, so amount/currency are derived from product price * units
+        // or fall back to placeholders ({ amount: 0, currency: "USD" }) until the order completes.
+        // NEVER use pending placeholder money for reconciliation/accounting; re-query the
+        // `tran_...` transaction or wait for `checkout.completed`.
         const amount =
           asNumber(orderObj.amount) ??
           asNumber(data.amount) ??
@@ -408,6 +473,7 @@ export function createCreemProvider(config: CreemProviderConfig): PaymentProvide
           customerId: stringOrId(data.customer),
           subscriptionId: stringOrId(data.subscription),
           metadata,
+          ...(requestId !== undefined ? { requestId } : {}),
           raw: data,
         };
       },
@@ -450,7 +516,7 @@ export function createCreemProvider(config: CreemProviderConfig): PaymentProvide
           });
         }
 
-        const data = await requestCreem({
+        const { data, requestId } = await requestCreem({
           method: "GET",
           path: `/v1/subscriptions?subscription_id=${encodeURIComponent(subId)}`,
           operation: "read",
@@ -460,10 +526,11 @@ export function createCreemProvider(config: CreemProviderConfig): PaymentProvide
             code: "provider_error",
             provider: CREEM_PROVIDER_NAME,
             message: "Creem getSubscription response did not include an id.",
+            requestId,
             raw: data,
           });
         }
-        return normalizeCreemSubscription(data);
+        return normalizeCreemSubscription(data, requestId);
       },
 
       async cancelSubscription(input: CancelSubscriptionInput): Promise<Subscription> {
@@ -477,7 +544,7 @@ export function createCreemProvider(config: CreemProviderConfig): PaymentProvide
           });
         }
 
-        const data = await requestCreem({
+        const { data, requestId } = await requestCreem({
           method: "POST",
           path: `/v1/subscriptions/${encodeURIComponent(subId)}/cancel`,
           operation: "write",
@@ -490,10 +557,11 @@ export function createCreemProvider(config: CreemProviderConfig): PaymentProvide
             code: "provider_error",
             provider: CREEM_PROVIDER_NAME,
             message: "Creem cancelSubscription response did not include an id.",
+            requestId,
             raw: data,
           });
         }
-        return normalizeCreemSubscription(data);
+        return normalizeCreemSubscription(data, requestId);
       },
 
       async createPortalSession(input: CreatePortalSessionInput): Promise<PortalSession> {
@@ -507,7 +575,7 @@ export function createCreemProvider(config: CreemProviderConfig): PaymentProvide
           });
         }
 
-        const data = await requestCreem({
+        const { data, requestId } = await requestCreem({
           method: "POST",
           path: "/v1/customers/billing",
           operation: "write",
@@ -522,6 +590,7 @@ export function createCreemProvider(config: CreemProviderConfig): PaymentProvide
             code: "provider_error",
             provider: CREEM_PROVIDER_NAME,
             message: "Creem customer portal response did not include customer_portal_link.",
+            requestId,
             raw: data,
           });
         }
@@ -529,6 +598,7 @@ export function createCreemProvider(config: CreemProviderConfig): PaymentProvide
         return {
           provider: CREEM_PROVIDER_NAME,
           url,
+          ...(requestId !== undefined ? { requestId } : {}),
           raw: data,
         };
       },
@@ -539,6 +609,8 @@ export function createCreemProvider(config: CreemProviderConfig): PaymentProvide
           expectedMode,
           maxWebhookBodyBytes,
           nowFn,
+          webhookToleranceSeconds,
+          cryptoStore,
         });
       },
     },

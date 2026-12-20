@@ -21,6 +21,7 @@ import {
 } from "@paykeel/core/internal";
 import {
   assertStripeLivemode,
+  extractStripeInvoicePaymentRefs,
   extractSubscriptionPeriodEnd,
   mapStripeSubscriptionStatus,
   parseStripeSignatureHeader,
@@ -92,12 +93,21 @@ function resolveStripeWebhookEventType(
       ) {
         return undefined;
       }
+      // Stripe emits a dedicated `refund.failed` event alongside `refund.updated` when an async
+      // refund fails. Only map `succeeded` and `canceled` here (canceled does not fire
+      // `refund.failed`), so subscribing to both events never double-emits `refund.failed`.
       if (refundStatus === "succeeded") return "refund.succeeded";
-      if (refundStatus === "failed" || refundStatus === "canceled") return "refund.failed";
+      if (refundStatus === "canceled") return "refund.failed";
       return undefined;
     }
     case "refund.failed":
       return "refund.failed";
+    case "charge.dispute.created":
+      return "dispute.created";
+    case "charge.dispute.closed":
+      return "dispute.closed";
+    case "radar.early_fraud_warning.created":
+      return "fraud.warning";
     case "customer.subscription.deleted":
       return "subscription.canceled";
     case "customer.subscription.created":
@@ -239,6 +249,12 @@ export async function verifyAndParseStripeWebhook(
   const currencyRaw = asString(object.currency);
   const isSubscriptionObject = eventType.startsWith("customer.subscription.");
   const isRefundEvent = eventType.startsWith("refund.");
+  const isInvoiceEvent = eventType.startsWith("invoice.");
+  const isDisputeOrFraudEvent =
+    normalizedType === "dispute.created" ||
+    normalizedType === "dispute.closed" ||
+    normalizedType === "fraud.warning";
+  const invoiceRefs = isInvoiceEvent ? extractStripeInvoicePaymentRefs(object) : undefined;
 
   const amount =
     normalizedType === "payment.failed"
@@ -260,6 +276,16 @@ export async function verifyAndParseStripeWebhook(
     : (stringOrId(object.subscription) ?? stringOrId(parentSubDetails?.subscription));
   const mergedMetadata = { ...subDetailsMeta, ...metadata };
 
+  const providerOrderId = isSubscriptionObject
+    ? undefined
+    : isRefundEvent
+      ? (stringOrId(object.payment_intent) ?? stringOrId(object.charge))
+      : isDisputeOrFraudEvent
+        ? (stringOrId(object.payment_intent) ?? stringOrId(object.charge) ?? asString(object.id))
+        : isInvoiceEvent
+          ? (invoiceRefs?.paymentIntentId ?? invoiceRefs?.chargeId ?? asString(object.id))
+          : (stringOrId(object.payment_intent) ?? asString(object.id));
+
   return {
     eventId,
     provider: STRIPE_PROVIDER_NAME,
@@ -271,11 +297,7 @@ export async function verifyAndParseStripeWebhook(
       subDetailsMeta.order_id ??
       subDetailsMeta.orderId ??
       asString(object.client_reference_id),
-    providerOrderId: isSubscriptionObject
-      ? undefined
-      : isRefundEvent
-        ? (stringOrId(object.payment_intent) ?? stringOrId(object.charge))
-        : (stringOrId(object.payment_intent) ?? asString(object.id)),
+    providerOrderId,
     refundId: isRefundEvent ? (metadata.refund_id ?? metadata.refundId) : undefined,
     providerRefundId: isRefundEvent ? asString(object.id) : undefined,
     subscriptionId: resolvedSubscriptionId,

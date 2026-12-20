@@ -6,6 +6,7 @@ import {
   type RefundStatus,
 } from "@paykeel/core";
 import {
+  type CryptoKeyStore,
   concatBytes,
   isRecord,
   rsaSignSha256,
@@ -50,6 +51,15 @@ export function decodeWechatAttachMetadata(attach: string | undefined): Record<s
   return { attach };
 }
 
+/**
+ * Maps WeChat Pay APIv3 `trade_state` to normalized `OrderStatus`.
+ *
+ * IMPORTANT: WeChat returns `trade_state: "REFUND"` (transferred to refund) whenever the order has
+ * ANY refund — including a 1-cent partial refund — and its transaction query API does not return
+ * cumulative refunded totals. `"REFUND"` is therefore mapped to `"refunded"` for compatibility,
+ * but callers MUST NOT assume a full refund: reconcile exact refunded amounts via local refund
+ * ledger + `getRefund()` + refund webhooks.
+ */
 export function mapWechatTradeState(tradeState: string | undefined): OrderStatus {
   switch (tradeState) {
     case "SUCCESS":
@@ -108,10 +118,12 @@ export interface WechatSignatureVerifierOptions {
   additionalKeys: ReadonlyMap<string, string>;
   webhookToleranceSeconds: number;
   nowFn: () => number;
+  /** Optional per-provider-instance lazy key cache. */
+  cryptoStore?: CryptoKeyStore;
 }
 
 export function resolveWechatVerificationPublicKey(
-  serial: string | null,
+  serial: string | null | undefined,
   options: Pick<
     WechatSignatureVerifierOptions,
     "primaryPublicKey" | "primaryPublicKeyId" | "additionalKeys"
@@ -145,11 +157,18 @@ export async function buildWechatAuthHeader(options: {
   privateKey: string;
   nowFn: () => number;
   nonceFn: () => string;
+  cryptoStore?: CryptoKeyStore;
 }): Promise<string> {
   const timestampSec = String(Math.floor(options.nowFn() / 1000));
   const nonce = options.nonceFn();
   const signingMessage = `${options.method}\n${options.pathWithQuery}\n${timestampSec}\n${nonce}\n${options.bodyText}\n`;
-  const signature = await rsaSignSha256(options.privateKey, signingMessage, WECHAT_PROVIDER_NAME);
+  const signature = options.cryptoStore
+    ? await options.cryptoStore.rsaSignSha256(
+        options.privateKey,
+        signingMessage,
+        WECHAT_PROVIDER_NAME,
+      )
+    : await rsaSignSha256(options.privateKey, signingMessage, WECHAT_PROVIDER_NAME);
   return (
     `WECHATPAY2-SHA256-RSA2048 ` +
     `mchid="${options.mchId}",nonce_str="${nonce}",signature="${signature}",timestamp="${timestampSec}",serial_no="${options.mchSerialNo}"`
@@ -162,10 +181,12 @@ export async function verifyWechatSignatureHeaders(
   enforceReplayWindow: boolean,
   options: WechatSignatureVerifierOptions,
 ): Promise<void> {
-  const signature = headers.get("wechatpay-signature");
-  const timestamp = headers.get("wechatpay-timestamp");
-  const nonce = headers.get("wechatpay-nonce");
-  const serial = headers.get("wechatpay-serial");
+  // HTTP header field-values may carry optional whitespace (OWS). Trim once and use the trimmed
+  // values for every check and for the signed message; raw body bytes remain untouched.
+  const signature = headers.get("wechatpay-signature")?.trim();
+  const timestamp = headers.get("wechatpay-timestamp")?.trim();
+  const nonce = headers.get("wechatpay-nonce")?.trim();
+  const serial = headers.get("wechatpay-serial")?.trim();
 
   if (!signature || !timestamp || !nonce) {
     throw new PaymentError({
@@ -184,8 +205,7 @@ export async function verifyWechatSignatureHeaders(
     });
   }
 
-  const trimmedTs = timestamp.trim();
-  const parsedTs = /^\d+$/.test(trimmedTs) ? Number.parseInt(trimmedTs, 10) : Number.NaN;
+  const parsedTs = /^\d+$/.test(timestamp) ? Number.parseInt(timestamp, 10) : Number.NaN;
   if (!Number.isSafeInteger(parsedTs) || parsedTs <= 0) {
     throw new PaymentError({
       code: "signature_invalid",
@@ -212,7 +232,14 @@ export async function verifyWechatSignatureHeaders(
     utf8ToBytes("\n"),
   );
 
-  const valid = await rsaVerifySha256(pubKey, signedBytes, signature, WECHAT_PROVIDER_NAME);
+  const valid = options.cryptoStore
+    ? await options.cryptoStore.rsaVerifySha256(
+        pubKey,
+        signedBytes,
+        signature,
+        WECHAT_PROVIDER_NAME,
+      )
+    : await rsaVerifySha256(pubKey, signedBytes, signature, WECHAT_PROVIDER_NAME);
   if (!valid) {
     throw new PaymentError({
       code: "signature_invalid",

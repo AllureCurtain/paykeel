@@ -85,13 +85,16 @@ export async function verifyAndParseWechatWebhook(
     });
   }
 
-  const plainBytes = await aes256GcmDecrypt({
+  const decryptInput = {
     key: ctx.apiV3Key,
     nonce,
     ciphertextBase64: ciphertext,
     associatedData,
     provider: WECHAT_PROVIDER_NAME,
-  });
+  };
+  const plainBytes = ctx.cryptoStore
+    ? await ctx.cryptoStore.aes256GcmDecrypt(decryptInput)
+    : await aes256GcmDecrypt(decryptInput);
 
   let decrypted: JsonRecord;
   try {
@@ -129,6 +132,14 @@ export async function verifyAndParseWechatWebhook(
   }
 
   if (eventType === "TRANSACTION.SUCCESS") {
+    if (asString(resource.original_type) !== "transaction") {
+      throw new PaymentError({
+        code: "validation",
+        provider: WECHAT_PROVIDER_NAME,
+        message: `WeChat Pay TRANSACTION.SUCCESS webhook has unexpected resource.original_type "${asString(resource.original_type) ?? ""}".`,
+        raw: envelope,
+      });
+    }
     if (!resourceAppId || resourceAppId !== ctx.appId) {
       throw new PaymentError({
         code: "validation",
@@ -174,12 +185,26 @@ export async function verifyAndParseWechatWebhook(
     eventType === "REFUND.ABNORMAL" ||
     eventType === "REFUND.CLOSED"
   ) {
-    const refundStatus = asString(decrypted.refund_status);
-    if (eventType === "REFUND.SUCCESS" && refundStatus && refundStatus !== "SUCCESS") {
+    if (asString(resource.original_type) !== "refund") {
       throw new PaymentError({
         code: "validation",
         provider: WECHAT_PROVIDER_NAME,
-        message: `WeChat Pay REFUND.SUCCESS payload has unexpected refund_status "${refundStatus}".`,
+        message: `WeChat Pay ${eventType} webhook has unexpected resource.original_type "${asString(resource.original_type) ?? ""}".`,
+        raw: envelope,
+      });
+    }
+    const refundStatus = asString(decrypted.refund_status);
+    const expectedRefundStatus =
+      eventType === "REFUND.SUCCESS"
+        ? "SUCCESS"
+        : eventType === "REFUND.ABNORMAL"
+          ? "ABNORMAL"
+          : "CLOSED";
+    if (refundStatus !== expectedRefundStatus) {
+      throw new PaymentError({
+        code: "validation",
+        provider: WECHAT_PROVIDER_NAME,
+        message: `WeChat Pay ${eventType} payload has unexpected refund_status "${refundStatus ?? ""}" (expected "${expectedRefundStatus}").`,
         raw: { envelope, decrypted },
       });
     }

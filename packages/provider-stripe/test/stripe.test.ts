@@ -532,7 +532,7 @@ describe("@paykeel/provider-stripe", () => {
     expect(sub.currentPeriodEnd).toBe(new Date(periodEndSec * 1000).toISOString());
 
     // Reject invalid ID prefixes
-    await expect(stripe.getOrder({ providerOrderId: "in_invalid" })).rejects.toMatchObject({
+    await expect(stripe.getOrder({ providerOrderId: "foo_invalid" })).rejects.toMatchObject({
       code: "validation",
     });
     await expect(stripe.closeOrder({ providerOrderId: "ch_invalid" })).rejects.toMatchObject({
@@ -580,7 +580,7 @@ describe("@paykeel/provider-stripe", () => {
     expect(refOk.providerRefundId).toBe("re_1");
     expect(refOk.amount).toBe(750);
 
-    const refFail = await send({
+    const refFail = send({
       id: "evt_ref_fail",
       type: "refund.updated",
       data: {
@@ -595,7 +595,7 @@ describe("@paykeel/provider-stripe", () => {
         },
       },
     });
-    expect(refFail.type).toBe("refund.failed");
+    await expect(refFail).rejects.toMatchObject({ code: "unsupported" });
 
     const refFailedEvt = await send({
       id: "evt_ref_failed_evt",
@@ -786,6 +786,28 @@ describe("@paykeel/provider-stripe", () => {
           livemode: false,
         });
       }
+      if (url.includes("/v1/invoices/in_sub_1")) {
+        expect(url).toContain("expand[]=payments.data.payment.payment_intent.latest_charge");
+        return jsonResponse({
+          id: "in_sub_1",
+          status: "paid",
+          status_transitions: { paid_at: invoicePaidAtSec },
+          currency: "usd",
+          payments: {
+            data: [
+              {
+                payment: {
+                  payment_intent: {
+                    id: "pi_sub_1",
+                    latest_charge: { id: "ch_sub_1", amount_refunded: 0 },
+                  },
+                },
+              },
+            ],
+          },
+          livemode: false,
+        });
+      }
       throw new Error(`Unexpected Stripe URL: ${url}`);
     });
 
@@ -888,7 +910,7 @@ describe("@paykeel/provider-stripe", () => {
     expect(refCreatedCanceled.type).toBe("refund.failed");
     expect(refCreatedCanceled.providerOrderId).toBeUndefined();
 
-    const refUpdatedFailed = await send({
+    const refUpdatedFailed = send({
       id: "evt_ref_upd_fail",
       type: "refund.updated",
       data: {
@@ -903,7 +925,7 @@ describe("@paykeel/provider-stripe", () => {
         previous_attributes: { status: "pending" },
       },
     });
-    expect(refUpdatedFailed.type).toBe("refund.failed");
+    await expect(refUpdatedFailed).rejects.toMatchObject({ code: "unsupported" });
 
     await expect(
       send({
@@ -1383,5 +1405,670 @@ describe("@paykeel/provider-stripe", () => {
     await expect(
       stripeMissingSubId.cancelSubscription({ subscriptionId: "sub_empty_1" }),
     ).rejects.toMatchObject({ code: "provider_error", provider: "stripe" });
+  });
+
+  it("sends 2026-11-18.endive API version, integration_identifier, quantity, providerOptions, and bounded idempotency keys", async () => {
+    const requests: Array<{
+      url: string;
+      method: string;
+      headers: Headers;
+      body: URLSearchParams | null;
+    }> = [];
+    const withRequestId = (body: unknown, requestId: string, status = 200) =>
+      new Response(JSON.stringify(body), {
+        status,
+        headers: { "Content-Type": "application/json", "stripe-request-id": requestId },
+      });
+
+    const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      const headers = new Headers(init?.headers);
+      const body = init?.body instanceof URLSearchParams ? init.body : null;
+      requests.push({ url, method, headers, body });
+
+      if (url.endsWith("/v1/checkout/sessions") && method === "POST") {
+        return withRequestId(
+          {
+            id: "cs_new_1",
+            url: `${LOCAL_BASE}/checkout/cs_new_1`,
+            expires_at: FIXED_NOW_SEC + 1800,
+            livemode: false,
+          },
+          "req_cs_1",
+        );
+      }
+      if (url.includes("/v1/checkout/sessions/cs_close_1/expire")) {
+        return withRequestId(
+          { id: "cs_close_1", status: "expired", livemode: false },
+          "req_close_1",
+        );
+      }
+      if (url.includes("/v1/payment_intents/pi_close_1/cancel")) {
+        return withRequestId(
+          {
+            id: "pi_close_1",
+            status: "canceled",
+            metadata: { order_id: "ord_close_pi" },
+            livemode: false,
+          },
+          "req_close_pi_1",
+        );
+      }
+      if (url.endsWith("/v1/subscriptions/sub_new_1") && method === "POST") {
+        return withRequestId(
+          {
+            id: "sub_new_1",
+            status: "active",
+            cancel_at_period_end: true,
+            livemode: false,
+          },
+          "req_sub_sched_1",
+        );
+      }
+      if (url.endsWith("/v1/subscriptions/sub_new_1") && method === "DELETE") {
+        return withRequestId(
+          { id: "sub_new_1", status: "canceled", livemode: false },
+          "req_sub_imm_1",
+        );
+      }
+      if (url.endsWith("/v1/billing_portal/sessions")) {
+        return withRequestId(
+          { url: `${LOCAL_BASE}/portal/new_1`, livemode: false },
+          "req_portal_1",
+        );
+      }
+      throw new Error(`Unexpected Stripe URL: ${url}`);
+    });
+
+    const stripe = createStripeProvider({
+      apiKey: "rk_test_restricted_key",
+      webhookSecret: WEBHOOK_SECRET,
+      fetch: fetchMock,
+      integrationIdentifier: "acme_pay",
+    });
+
+    const session = await stripe.createCheckout({
+      orderId: "ord_new_1",
+      productId: "price_pro",
+      paymentType: "subscription",
+      quantity: 3,
+      successUrl: `${LOCAL_BASE}/ok`,
+      idempotencyKey: "custom-checkout-key",
+      providerOptions: {
+        stripe: {
+          trialDays: 14,
+          allowPromotionCodes: true,
+          automaticTax: true,
+          locale: "zh",
+          integrationIdentifier: "checkout_override",
+        },
+      },
+    });
+    expect(session.requestId).toBe("req_cs_1");
+    expect(requests[0]?.headers.get("Stripe-Version")).toBe("2026-11-18.endive");
+    expect(requests[0]?.headers.get("Idempotency-Key")).toBe("custom-checkout-key");
+    expect(requests[0]?.body?.get("line_items[0][quantity]")).toBe("3");
+    expect(requests[0]?.body?.get("allow_promotion_codes")).toBe("true");
+    expect(requests[0]?.body?.get("automatic_tax[enabled]")).toBe("true");
+    expect(requests[0]?.body?.get("locale")).toBe("zh");
+    expect(requests[0]?.body?.get("subscription_data[trial_period_days]")).toBe("14");
+    expect(requests[0]?.body?.get("integration_identifier")).toMatch(
+      /^checkout_override_[0-9a-f]{8}$/,
+    );
+
+    const secondSession = await stripe.createCheckout({
+      orderId: "ord_new_2",
+      money: { amount: 100, currency: "USD" },
+      subject: "Standard",
+      successUrl: `${LOCAL_BASE}/ok`,
+      quantity: 2,
+    });
+    expect(secondSession.providerOrderId).toBe("cs_new_1");
+    expect(requests[1]?.headers.get("Idempotency-Key")).toBe("paykeel:checkout:ord_new_2");
+    expect(requests[1]?.body?.get("line_items[0][price_data][unit_amount]")).toBe("100");
+    expect(requests[1]?.body?.get("line_items[0][quantity]")).toBe("2");
+    expect(requests[1]?.body?.get("integration_identifier")).toMatch(/^acme_pay_[0-9a-f]{8}$/);
+
+    const expired = await stripe.closeOrder({ providerOrderId: "cs_close_1" });
+    expect(expired.closed).toBe(true);
+    expect(expired.requestId).toBe("req_close_1");
+    expect(
+      requests
+        .find((req) => req.url.includes("/cs_close_1/expire"))
+        ?.headers.get("Idempotency-Key"),
+    ).toBe("paykeel:closeOrder:cs_close_1");
+
+    const canceledPi = await stripe.closeOrder({
+      providerOrderId: "pi_close_1",
+      idempotencyKey: "custom-close-key",
+    });
+    expect(canceledPi.closed).toBe(true);
+    expect(canceledPi.requestId).toBe("req_close_pi_1");
+    expect(canceledPi.orderId).toBe("ord_close_pi");
+    expect(
+      requests
+        .find((req) => req.url.includes("/pi_close_1/cancel"))
+        ?.headers.get("Idempotency-Key"),
+    ).toBe("custom-close-key");
+
+    const scheduled = await stripe.cancelSubscription({
+      subscriptionId: "sub_new_1",
+      cancelAtPeriodEnd: true,
+    });
+    expect(scheduled.cancelAtPeriodEnd).toBe(true);
+    expect(scheduled.requestId).toBe("req_sub_sched_1");
+    expect(
+      requests
+        .find((req) => req.method === "POST" && req.url.endsWith("/subscriptions/sub_new_1"))
+        ?.headers.get("Idempotency-Key"),
+    ).toBe("paykeel:cancelSubscription:sub_new_1:period_end");
+
+    const immediate = await stripe.cancelSubscription({ subscriptionId: "sub_new_1" });
+    expect(immediate.status).toBe("canceled");
+    expect(immediate.requestId).toBe("req_sub_imm_1");
+    expect(
+      requests
+        .find((req) => req.method === "DELETE" && req.url.endsWith("/subscriptions/sub_new_1"))
+        ?.headers.get("Idempotency-Key"),
+    ).toBe("paykeel:cancelSubscription:sub_new_1:immediate");
+
+    const portal = await stripe.createPortalSession({
+      customerId: "cus_1",
+      returnUrl: `${LOCAL_BASE}/billing`,
+    });
+    expect(portal.requestId).toBe("req_portal_1");
+    const portalKey = requests
+      .find((req) => req.url.endsWith("/v1/billing_portal/sessions"))
+      ?.headers.get("Idempotency-Key");
+    expect(portalKey).toMatch(/^paykeel:portal:cus_1:[0-9a-f]{8}$/);
+
+    const callsBeforeValidation = fetchMock.mock.calls.length;
+    await expect(
+      stripe.createCheckout({
+        orderId: "ord_bad_opt",
+        money: { amount: 100, currency: "USD" },
+        subject: "Bad",
+        successUrl: `${LOCAL_BASE}/ok`,
+        quantity: 0,
+      }),
+    ).rejects.toMatchObject({ code: "validation" });
+    await expect(
+      stripe.createCheckout({
+        orderId: "ord_bad_trial",
+        money: { amount: 100, currency: "USD" },
+        subject: "Bad",
+        successUrl: `${LOCAL_BASE}/ok`,
+        providerOptions: { stripe: { trialDays: 7 } },
+      }),
+    ).rejects.toMatchObject({ code: "validation" });
+    await expect(
+      stripe.createCheckout({
+        orderId: "ord_bad_provider",
+        money: { amount: 100, currency: "USD" },
+        subject: "Bad",
+        successUrl: `${LOCAL_BASE}/ok`,
+        providerOptions: { creem: {} },
+      }),
+    ).rejects.toMatchObject({ code: "validation" });
+    await expect(
+      stripe.createCheckout({
+        orderId: "ord_bad_unknown_opt",
+        money: { amount: 100, currency: "USD" },
+        subject: "Bad",
+        successUrl: `${LOCAL_BASE}/ok`,
+        providerOptions: { stripe: { bogus: true } as never },
+      }),
+    ).rejects.toMatchObject({ code: "validation" });
+    await expect(
+      stripe.createCheckout({
+        orderId: "ord_bad_opt_type",
+        money: { amount: 100, currency: "USD" },
+        subject: "Bad",
+        successUrl: `${LOCAL_BASE}/ok`,
+        providerOptions: { stripe: { allowPromotionCodes: "yes" as never } },
+      }),
+    ).rejects.toMatchObject({ code: "validation" });
+    await expect(
+      stripe.createCheckout({
+        orderId: "ord_bad_locale",
+        money: { amount: 100, currency: "USD" },
+        subject: "Bad",
+        successUrl: `${LOCAL_BASE}/ok`,
+        providerOptions: { stripe: { locale: " " } },
+      }),
+    ).rejects.toMatchObject({ code: "validation" });
+    await expect(
+      stripe.createCheckout({
+        orderId: "ord_bad_idem",
+        money: { amount: 100, currency: "USD" },
+        subject: "Bad",
+        successUrl: `${LOCAL_BASE}/ok`,
+        idempotencyKey: "k".repeat(256),
+      }),
+    ).rejects.toMatchObject({ code: "validation" });
+    await expect(
+      stripe.createCheckout({
+        orderId: "ord_bad_idem_empty",
+        money: { amount: 100, currency: "USD" },
+        subject: "Bad",
+        successUrl: `${LOCAL_BASE}/ok`,
+        idempotencyKey: "   ",
+      }),
+    ).rejects.toMatchObject({ code: "validation" });
+    await expect(
+      stripe.closeOrder({ providerOrderId: "cs_x", idempotencyKey: "x".repeat(256) }),
+    ).rejects.toMatchObject({ code: "validation" });
+    await expect(
+      stripe.cancelSubscription({
+        subscriptionId: "sub_x",
+        idempotencyKey: "x".repeat(256),
+      }),
+    ).rejects.toMatchObject({ code: "validation" });
+    await expect(
+      stripe.createPortalSession({
+        customerId: "cus_1",
+        returnUrl: `${LOCAL_BASE}/billing`,
+        idempotencyKey: "x".repeat(256),
+      }),
+    ).rejects.toMatchObject({ code: "validation" });
+    expect(fetchMock.mock.calls.length).toBe(callsBeforeValidation);
+
+    expect(() =>
+      createStripeProvider({
+        apiKey: TEST_KEY,
+        webhookSecret: WEBHOOK_SECRET,
+        integrationIdentifier: "bad space!",
+      }),
+    ).toThrowError(expect.objectContaining({ code: "validation" }));
+    expect(() =>
+      createStripeProvider({
+        apiKey: TEST_KEY,
+        webhookSecret: WEBHOOK_SECRET,
+        integrationIdentifier: "a".repeat(250),
+      }),
+    ).toThrowError(expect.objectContaining({ code: "validation" }));
+
+    const errorStripe = createStripeProvider({
+      apiKey: TEST_KEY,
+      webhookSecret: WEBHOOK_SECRET,
+      fetch: async () =>
+        withRequestId(
+          { error: { message: "No such payment_intent", code: "resource_missing" } },
+          "req_err_1",
+          404,
+        ),
+    });
+    try {
+      await errorStripe.getOrder({ providerOrderId: "pi_missing" });
+      expect.unreachable();
+    } catch (err) {
+      expect(isPaymentError(err)).toBe(true);
+      if (isPaymentError(err)) {
+        expect(err.code).toBe("not_found");
+        expect(err.requestId).toBe("req_err_1");
+        expect(err.providerCode).toBe("resource_missing");
+        const serialized = JSON.parse(JSON.stringify(err)) as Record<string, unknown>;
+        expect(serialized.requestId).toBe("req_err_1");
+        expect(serialized).not.toHaveProperty("raw");
+      }
+    }
+  });
+
+  it("supports basil+ invoice payment refs for getOrder/refund/webhooks and maps dispute/fraud events without double refund failure", async () => {
+    const withRequestId = (body: unknown, requestId: string, status = 200) =>
+      new Response(JSON.stringify(body), {
+        status,
+        headers: { "Content-Type": "application/json", "stripe-request-id": requestId },
+      });
+
+    const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+
+      if (
+        url.includes(
+          "/v1/checkout/sessions/cs_sub_refund?expand[]=payment_intent.latest_charge&expand[]=invoice",
+        )
+      ) {
+        return withRequestId(
+          {
+            id: "cs_sub_refund",
+            mode: "subscription",
+            status: "complete",
+            payment_status: "paid",
+            payment_intent: null,
+            amount_total: 1000,
+            currency: "usd",
+            customer: "cus_sub_ref",
+            subscription: "sub_ref",
+            invoice: "in_sub_ref",
+            metadata: { order_id: "ord_sub_ref" },
+            livemode: false,
+          },
+          "req_cs_sub_ref",
+        );
+      }
+      if (url.endsWith("/v1/checkout/sessions/cs_sub_refund")) {
+        return withRequestId(
+          {
+            id: "cs_sub_refund",
+            mode: "subscription",
+            payment_intent: null,
+            invoice: "in_sub_ref",
+            metadata: { order_id: "ord_sub_ref" },
+            livemode: false,
+          },
+          "req_cs_sub_refund",
+        );
+      }
+      if (url.includes("/v1/invoices/in_sub_ref?")) {
+        return withRequestId(
+          {
+            id: "in_sub_ref",
+            status: "paid",
+            amount_paid: 1000,
+            currency: "usd",
+            customer: "cus_sub_ref",
+            parent: { subscription_details: { subscription: "sub_ref" } },
+            metadata: { order_id: "ord_sub_ref" },
+            status_transitions: { paid_at: FIXED_NOW_SEC - 30 },
+            payments: {
+              data: [
+                {
+                  payment: {
+                    payment_intent: {
+                      id: "pi_sub_ref",
+                      amount: 1000,
+                      currency: "usd",
+                      latest_charge: { id: "ch_sub_ref", amount_refunded: 400 },
+                    },
+                  },
+                },
+              ],
+            },
+            livemode: false,
+          },
+          "req_inv_sub_ref",
+        );
+      }
+      if (url.includes("/v1/invoices/in_legacy?")) {
+        return withRequestId(
+          {
+            id: "in_legacy",
+            status: "paid",
+            amount_paid: 800,
+            currency: "usd",
+            payment_intent: "pi_legacy",
+            metadata: { order_id: "ord_legacy" },
+            status_transitions: { paid_at: FIXED_NOW_SEC - 20 },
+            livemode: false,
+          },
+          "req_inv_legacy",
+        );
+      }
+      if (url.includes("/v1/invoices/in_charge_only?")) {
+        return withRequestId(
+          {
+            id: "in_charge_only",
+            status: "paid",
+            amount_paid: 600,
+            currency: "usd",
+            charge: "ch_invoice_only",
+            metadata: { orderId: "ord_inv_charge" },
+            livemode: false,
+          },
+          "req_inv_charge",
+        );
+      }
+      if (url.includes("/v1/payment_intents/pi_legacy?expand[]=latest_charge")) {
+        return withRequestId(
+          {
+            id: "pi_legacy",
+            status: "succeeded",
+            amount: 800,
+            currency: "usd",
+            customer: "cus_legacy",
+            latest_charge: { id: "ch_legacy", amount_refunded: 300 },
+            livemode: false,
+          },
+          "req_pi_legacy",
+        );
+      }
+      if (url.endsWith("/v1/refunds") && method === "POST") {
+        const body = init?.body as URLSearchParams;
+        if (body.get("payment_intent") === "pi_sub_ref") {
+          return withRequestId(
+            {
+              id: "re_sub_ref",
+              payment_intent: "pi_sub_ref",
+              amount: 400,
+              currency: "usd",
+              status: "succeeded",
+              livemode: false,
+            },
+            "req_refund_sub",
+          );
+        }
+        if (body.get("charge") === "ch_invoice_only") {
+          return withRequestId(
+            {
+              id: "re_charge_ref",
+              charge: "ch_invoice_only",
+              amount: 200,
+              currency: "usd",
+              status: "pending",
+              livemode: false,
+            },
+            "req_refund_charge",
+          );
+        }
+        throw new Error(`Unexpected refund body: ${body.toString()}`);
+      }
+      throw new Error(`Unexpected Stripe URL: ${url}`);
+    });
+
+    const stripe = createStripeProvider({
+      apiKey: TEST_KEY,
+      webhookSecret: WEBHOOK_SECRET,
+      fetch: fetchMock,
+      now: () => FIXED_NOW_MS,
+    });
+
+    const subOrder = await stripe.getOrder({ providerOrderId: "cs_sub_refund" });
+    expect(subOrder.status).toBe("partially_refunded");
+    expect(subOrder.refundedAmount).toBe(400);
+    expect(subOrder.subscriptionId).toBe("sub_ref");
+    expect(subOrder.paidAt).toBe(new Date((FIXED_NOW_SEC - 30) * 1000).toISOString());
+    expect(subOrder.requestId).toBe("req_cs_sub_ref");
+
+    const legacyOrder = await stripe.getOrder({ providerOrderId: "in_legacy" });
+    expect(legacyOrder.status).toBe("partially_refunded");
+    expect(legacyOrder.refundedAmount).toBe(300);
+    expect(legacyOrder.orderId).toBe("ord_legacy");
+    expect(legacyOrder.providerOrderId).toBe("in_legacy");
+    expect(legacyOrder.customerId).toBe("cus_legacy");
+    expect(legacyOrder.requestId).toBe("req_pi_legacy");
+
+    const subRefund = await stripe.refund({
+      refundId: "ref_sub_1",
+      providerOrderId: "cs_sub_refund",
+      money: { amount: 400, currency: "USD" },
+      idempotencyKey: "custom-refund-key",
+    });
+    expect(subRefund.providerRefundId).toBe("re_sub_ref");
+    expect(subRefund.providerOrderId).toBe("pi_sub_ref");
+    expect(subRefund.orderId).toBe("ord_sub_ref");
+    expect(subRefund.requestId).toBe("req_refund_sub");
+
+    const chargeRefund = await stripe.refund({
+      refundId: "ref_charge_1",
+      providerOrderId: "in_charge_only",
+      money: { amount: 200, currency: "USD" },
+    });
+    expect(chargeRefund.providerRefundId).toBe("re_charge_ref");
+    expect(chargeRefund.providerOrderId).toBe("ch_invoice_only");
+    expect(chargeRefund.orderId).toBe("ord_inv_charge");
+    expect(chargeRefund.status).toBe("pending");
+    expect(chargeRefund.requestId).toBe("req_refund_charge");
+
+    async function sendWebhook(eventObj: Record<string, unknown>) {
+      const rawBody = JSON.stringify({
+        created: FIXED_NOW_SEC,
+        livemode: false,
+        ...eventObj,
+      });
+      const sig = await signStripePayload(WEBHOOK_SECRET, rawBody, FIXED_NOW_SEC);
+      return stripe.verifyAndParseWebhook({ headers: { "stripe-signature": sig }, rawBody });
+    }
+
+    const invoicePaidNew = await sendWebhook({
+      id: "evt_inv_paid_new",
+      type: "invoice.paid",
+      data: {
+        object: {
+          id: "in_paid_new",
+          livemode: false,
+          amount_paid: 1200,
+          currency: "usd",
+          payments: {
+            data: [
+              {
+                payment: {
+                  payment_intent: "pi_paid_new",
+                  charge: "ch_paid_new",
+                },
+              },
+            ],
+          },
+          metadata: { order_id: "ord_inv_paid_new" },
+        },
+      },
+    });
+    expect(invoicePaidNew.type).toBe("payment.succeeded");
+    expect(invoicePaidNew.providerOrderId).toBe("pi_paid_new");
+
+    const invoicePaidCharge = await sendWebhook({
+      id: "evt_inv_paid_charge",
+      type: "invoice.paid",
+      data: {
+        object: {
+          id: "in_paid_charge",
+          livemode: false,
+          amount_paid: 1200,
+          currency: "usd",
+          payments: { data: [{ payment: { charge: "ch_paid_charge" } }] },
+        },
+      },
+    });
+    expect(invoicePaidCharge.providerOrderId).toBe("ch_paid_charge");
+
+    const invoicePaidFallback = await sendWebhook({
+      id: "evt_inv_paid_fallback",
+      type: "invoice.paid",
+      data: {
+        object: {
+          id: "in_paid_fallback",
+          livemode: false,
+          amount_paid: 1200,
+          currency: "usd",
+        },
+      },
+    });
+    expect(invoicePaidFallback.providerOrderId).toBe("in_paid_fallback");
+
+    const disputeCreated = await sendWebhook({
+      id: "evt_dispute_created",
+      type: "charge.dispute.created",
+      data: {
+        object: {
+          id: "du_1",
+          livemode: false,
+          charge: "ch_disputed",
+          amount: 1500,
+          currency: "usd",
+          metadata: { order_id: "ord_dispute" },
+        },
+      },
+    });
+    expect(disputeCreated.type).toBe("dispute.created");
+    expect(disputeCreated.providerOrderId).toBe("ch_disputed");
+    expect(disputeCreated.amount).toBe(1500);
+    expect(disputeCreated.orderId).toBe("ord_dispute");
+
+    const disputeClosed = await sendWebhook({
+      id: "evt_dispute_closed",
+      type: "charge.dispute.closed",
+      data: {
+        object: {
+          id: "du_1",
+          livemode: false,
+          payment_intent: "pi_disputed",
+          amount: 1500,
+          currency: "usd",
+        },
+      },
+    });
+    expect(disputeClosed.type).toBe("dispute.closed");
+    expect(disputeClosed.providerOrderId).toBe("pi_disputed");
+
+    const fraudWarning = await sendWebhook({
+      id: "evt_fraud_warning",
+      type: "radar.early_fraud_warning.created",
+      data: {
+        object: {
+          id: "efw_1",
+          livemode: false,
+          charge: "ch_fraud",
+          payment_intent: "pi_fraud",
+        },
+      },
+    });
+    expect(fraudWarning.type).toBe("fraud.warning");
+    expect(fraudWarning.providerOrderId).toBe("pi_fraud");
+
+    await expect(
+      sendWebhook({
+        id: "evt_ref_upd_failed_no_dup",
+        type: "refund.updated",
+        data: {
+          object: { id: "re_fail", livemode: false, status: "failed", amount: 100 },
+          previous_attributes: { status: "pending" },
+        },
+      }),
+    ).rejects.toMatchObject({ code: "unsupported" });
+
+    const refundUpdatedCanceled = await sendWebhook({
+      id: "evt_ref_upd_canceled",
+      type: "refund.updated",
+      data: {
+        object: {
+          id: "re_cancel",
+          livemode: false,
+          status: "canceled",
+          amount: 100,
+          currency: "usd",
+          payment_intent: "pi_1",
+        },
+        previous_attributes: { status: "pending" },
+      },
+    });
+    expect(refundUpdatedCanceled.type).toBe("refund.failed");
+
+    const refundFailedEvent = await sendWebhook({
+      id: "evt_ref_failed_dedicated",
+      type: "refund.failed",
+      data: {
+        object: {
+          id: "re_fail",
+          livemode: false,
+          status: "failed",
+          amount: 100,
+          currency: "usd",
+          payment_intent: "pi_1",
+        },
+      },
+    });
+    expect(refundFailedEvent.type).toBe("refund.failed");
   });
 });

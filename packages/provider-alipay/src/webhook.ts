@@ -4,12 +4,13 @@ import {
   PaymentError,
   type WebhookInput,
 } from "@paykeel/core";
-import { rsaVerifySha256 } from "@paykeel/core/internal";
+import { type CryptoKeyStore, rsaVerifySha256 } from "@paykeel/core/internal";
 import {
   ALIPAY_PROVIDER_NAME,
   buildAlipayNotifySignContent,
   decodePassbackParams,
   mapAlipayWebhookType,
+  parseAlipayCstTime,
   toIsoFromAlipayTime,
   yuanToFen,
 } from "./helpers.js";
@@ -20,6 +21,10 @@ export interface VerifyAlipayWebhookContext {
   alipayPublicKey: string;
   maxWebhookBodyBytes?: number;
   nowFn: () => number;
+  /** Optional replay tolerance in seconds for `notify_time` (default 0 = disabled). */
+  webhookToleranceSeconds?: number;
+  /** Optional per-provider-instance lazy key cache. */
+  cryptoStore?: CryptoKeyStore;
 }
 
 export async function verifyAndParseAlipayWebhook(
@@ -55,12 +60,14 @@ export async function verifyAndParseAlipayWebhook(
   }
 
   const signContent = buildAlipayNotifySignContent(params);
-  const verified = await rsaVerifySha256(
-    ctx.alipayPublicKey,
-    signContent,
-    sign,
-    ALIPAY_PROVIDER_NAME,
-  );
+  const verified = ctx.cryptoStore
+    ? await ctx.cryptoStore.rsaVerifySha256(
+        ctx.alipayPublicKey,
+        signContent,
+        sign,
+        ALIPAY_PROVIDER_NAME,
+      )
+    : await rsaVerifySha256(ctx.alipayPublicKey, signContent, sign, ALIPAY_PROVIDER_NAME);
   if (!verified) {
     throw new PaymentError({
       code: "signature_invalid",
@@ -86,6 +93,27 @@ export async function verifyAndParseAlipayWebhook(
         code: "validation",
         provider: ALIPAY_PROVIDER_NAME,
         message: "Alipay webhook seller_id is missing or does not match configured merchant.",
+      });
+    }
+  }
+
+  // Optional replay-window check based on signed `notify_time` (UTC+8). Defaults to 0 (disabled)
+  // because Alipay legitimately retries async notifications for up to 25 hours.
+  const toleranceSeconds = ctx.webhookToleranceSeconds ?? 0;
+  if (toleranceSeconds > 0) {
+    const notifyTimeMs = parseAlipayCstTime(param("notify_time"));
+    if (notifyTimeMs === undefined) {
+      throw new PaymentError({
+        code: "signature_invalid",
+        provider: ALIPAY_PROVIDER_NAME,
+        message: "Alipay webhook notify_time is missing or malformed for replay-window validation.",
+      });
+    }
+    if (Math.abs(ctx.nowFn() - notifyTimeMs) > toleranceSeconds * 1000) {
+      throw new PaymentError({
+        code: "signature_invalid",
+        provider: ALIPAY_PROVIDER_NAME,
+        message: `Alipay webhook notify_time is outside the ${toleranceSeconds}s replay tolerance window.`,
       });
     }
   }

@@ -30,18 +30,21 @@ import {
 import {
   asNumber,
   asString,
+  assertAllowedProviderOptionKeys,
   attachProviderMaxWebhookBodyBytes,
+  createCryptoKeyStore,
   formatRfc3339CstTimestamp,
+  getProviderOptionsEntry,
   isRecord,
   type JsonRecord,
   normalizeBaseUrl,
   normalizeMetadata,
-  rsaSignSha256,
   toIsoTimestamp,
   trimString,
   utf8ToBytes,
   validateMaxBodyBytes,
   validatePaymentType,
+  validateQuantity,
   validateTimeoutMs,
   validateWebhookToleranceSeconds,
 } from "@paykeel/core/internal";
@@ -59,6 +62,65 @@ import { verifyAndParseWechatWebhook } from "./webhook.js";
 
 const DEFAULT_API_BASE = "https://api.mch.weixin.qq.com";
 const DEFAULT_WEBHOOK_TOLERANCE_SECONDS = 300;
+const ALLOWED_WECHAT_CHECKOUT_OPTIONS = ["h5Info"] as const;
+const ALLOWED_H5_INFO_KEYS = [
+  "type",
+  "wapUrl",
+  "wapName",
+  "appName",
+  "appUrl",
+  "packageName",
+] as const;
+const H5_INFO_FIELD_MAP: ReadonlyArray<readonly [string, string]> = [
+  ["wapUrl", "wap_url"],
+  ["wapName", "wap_name"],
+  ["appName", "app_name"],
+  ["appUrl", "app_url"],
+  ["packageName", "package_name"],
+];
+
+function mapWechatH5Info(raw: unknown): Record<string, unknown> | undefined {
+  if (raw === undefined) return undefined;
+  if (!isRecord(raw)) {
+    throw new PaymentError({
+      code: "validation",
+      provider: WECHAT_PROVIDER_NAME,
+      message: "providerOptions.wechat.h5Info must be a plain object.",
+    });
+  }
+  for (const key of Object.keys(raw)) {
+    if (!(ALLOWED_H5_INFO_KEYS as readonly string[]).includes(key)) {
+      throw new PaymentError({
+        code: "validation",
+        provider: WECHAT_PROVIDER_NAME,
+        message: `Unsupported option "${key}" in providerOptions.wechat.h5Info. Expected one of: ${ALLOWED_H5_INFO_KEYS.join(", ")}.`,
+      });
+    }
+  }
+  const type = trimString(raw.type);
+  if (!type) {
+    throw new PaymentError({
+      code: "validation",
+      provider: WECHAT_PROVIDER_NAME,
+      message: "providerOptions.wechat.h5Info.type is required.",
+    });
+  }
+  const out: Record<string, unknown> = { type };
+  for (const [camelKey, snakeKey] of H5_INFO_FIELD_MAP) {
+    const value = raw[camelKey];
+    if (value === undefined) continue;
+    const trimmed = trimString(value);
+    if (!trimmed) {
+      throw new PaymentError({
+        code: "validation",
+        provider: WECHAT_PROVIDER_NAME,
+        message: `providerOptions.wechat.h5Info.${camelKey} must be a non-empty string.`,
+      });
+    }
+    out[snakeKey] = trimmed;
+  }
+  return out;
+}
 
 export const WECHATPAY_CAPABILITIES = freezeCapabilities({
   checkoutModes: ["qrcode", "jsapi", "h5"],
@@ -211,6 +273,8 @@ export function createWechatPayProvider(config: WechatPayProviderConfig): Paymen
   const fetchImpl = config.fetch;
   const nowFn = config.now ?? (() => Date.now());
   const nonceFn = config.nonce ?? (() => globalThis.crypto.randomUUID().replace(/-/g, ""));
+  // Per-provider-instance lazy WebCrypto key cache (no cross-tenant LRU thrash, no SHA-256 hash).
+  const cryptoStore = createCryptoKeyStore();
 
   const verifierOptions = {
     primaryPublicKey,
@@ -218,6 +282,7 @@ export function createWechatPayProvider(config: WechatPayProviderConfig): Paymen
     additionalKeys,
     webhookToleranceSeconds,
     nowFn,
+    cryptoStore,
   };
 
   async function requestWechat(options: {
@@ -225,7 +290,7 @@ export function createWechatPayProvider(config: WechatPayProviderConfig): Paymen
     path: string;
     operation: "read" | "write";
     body?: Record<string, unknown>;
-  }): Promise<JsonRecord> {
+  }): Promise<{ data: JsonRecord; requestId?: string }> {
     const bodyText = options.body !== undefined ? JSON.stringify(options.body) : "";
     const authorization = await buildWechatAuthHeader({
       method: options.method,
@@ -236,6 +301,7 @@ export function createWechatPayProvider(config: WechatPayProviderConfig): Paymen
       privateKey,
       nowFn,
       nonceFn,
+      cryptoStore,
     });
 
     const headers: Record<string, string> = {
@@ -256,6 +322,7 @@ export function createWechatPayProvider(config: WechatPayProviderConfig): Paymen
       provider: WECHAT_PROVIDER_NAME,
       fetch: fetchImpl,
     });
+    const requestId = response.requestId;
 
     const hasSigHeader = response.headers.has("wechatpay-signature");
     if (hasSigHeader) {
@@ -270,6 +337,7 @@ export function createWechatPayProvider(config: WechatPayProviderConfig): Paymen
         code: "signature_invalid",
         provider: WECHAT_PROVIDER_NAME,
         statusCode: response.status,
+        requestId,
         message: "Missing Wechatpay-Signature header on WeChat Pay APIv3 response.",
       });
     }
@@ -280,10 +348,11 @@ export function createWechatPayProvider(config: WechatPayProviderConfig): Paymen
           code: mapHttpStatusToErrorCode(response.status),
           provider: WECHAT_PROVIDER_NAME,
           statusCode: response.status,
+          requestId,
           message: `WeChat Pay APIv3 error (HTTP ${response.status}).`,
         });
       }
-      return {};
+      return { data: {}, requestId };
     }
 
     let parsed: JsonRecord;
@@ -295,6 +364,7 @@ export function createWechatPayProvider(config: WechatPayProviderConfig): Paymen
         code: mapHttpStatusToErrorCode(response.status),
         provider: WECHAT_PROVIDER_NAME,
         statusCode: response.status,
+        requestId,
         message: `WeChat Pay APIv3 returned a non-JSON response (HTTP ${response.status}).`,
         raw: response.rawText,
       });
@@ -307,12 +377,13 @@ export function createWechatPayProvider(config: WechatPayProviderConfig): Paymen
         provider: WECHAT_PROVIDER_NAME,
         statusCode: response.status,
         providerCode,
+        requestId,
         message: asString(parsed.message) ?? `WeChat Pay APIv3 error (HTTP ${response.status}).`,
         raw: parsed,
       });
     }
 
-    return parsed;
+    return { data: parsed, requestId };
   }
 
   async function queryOrderInternal(input: GetOrderInput): Promise<PaymentOrder> {
@@ -331,7 +402,7 @@ export function createWechatPayProvider(config: WechatPayProviderConfig): Paymen
       ? `/v3/pay/transactions/id/${encodeURIComponent(transactionId)}?mchid=${encodeURIComponent(mchId)}`
       : `/v3/pay/transactions/out-trade-no/${encodeURIComponent(outTradeNo!)}?mchid=${encodeURIComponent(mchId)}`;
 
-    const data = await requestWechat({
+    const { data, requestId } = await requestWechat({
       method: "GET",
       path,
       operation: "read",
@@ -353,10 +424,12 @@ export function createWechatPayProvider(config: WechatPayProviderConfig): Paymen
         currency: normalizeCurrency(asString(amountObj.currency) ?? "CNY", WECHAT_PROVIDER_NAME),
       },
       // WeChat transaction query does not include cumulative refunded totals; use getRefund().
+      // Note: trade_state "REFUND" (status "refunded") also covers partial refunds.
       refundedAmount: undefined,
       paidAt: successTime ? toIsoTimestamp(successTime) : undefined,
       customerId: asString(payerObj.openid),
       metadata: decodeWechatAttachMetadata(asString(data.attach)),
+      ...(requestId !== undefined ? { requestId } : {}),
       raw: data,
     };
   }
@@ -383,6 +456,37 @@ export function createWechatPayProvider(config: WechatPayProviderConfig): Paymen
             WECHATPAY_CAPABILITIES.oneTimePayment,
             "oneTimePayment",
           );
+        }
+        const quantity = validateQuantity(input.quantity, WECHAT_PROVIDER_NAME);
+        if (quantity !== 1) {
+          throw new PaymentError({
+            code: "validation",
+            provider: WECHAT_PROVIDER_NAME,
+            message:
+              "quantity > 1 is not supported by WeChat Pay checkout; encode the total amount in money.amount instead.",
+          });
+        }
+
+        const wechatOptions = getProviderOptionsEntry(
+          input.providerOptions,
+          "wechat",
+          WECHAT_PROVIDER_NAME,
+        );
+        if (wechatOptions) {
+          assertAllowedProviderOptionKeys(
+            wechatOptions,
+            ALLOWED_WECHAT_CHECKOUT_OPTIONS,
+            "wechat",
+            WECHAT_PROVIDER_NAME,
+          );
+        }
+        const customH5Info = mapWechatH5Info(wechatOptions?.h5Info);
+        if (customH5Info && mode !== "h5") {
+          throw new PaymentError({
+            code: "validation",
+            provider: WECHAT_PROVIDER_NAME,
+            message: 'providerOptions.wechat.h5Info is only valid when mode is "h5".',
+          });
         }
 
         if (!input.money) {
@@ -465,7 +569,7 @@ export function createWechatPayProvider(config: WechatPayProviderConfig): Paymen
         };
 
         if (mode === "qrcode") {
-          const data = await requestWechat({
+          const { data, requestId } = await requestWechat({
             method: "POST",
             path: "/v3/pay/transactions/native",
             operation: "write",
@@ -478,6 +582,7 @@ export function createWechatPayProvider(config: WechatPayProviderConfig): Paymen
               code: "provider_error",
               provider: WECHAT_PROVIDER_NAME,
               message: "WeChat Pay Native response did not include code_url.",
+              requestId,
               raw: data,
             });
           }
@@ -490,6 +595,7 @@ export function createWechatPayProvider(config: WechatPayProviderConfig): Paymen
             mode: "qrcode",
             qrCodeUrl: codeUrl,
             expiresAt: expiresAtIso,
+            ...(requestId !== undefined ? { requestId } : {}),
             raw: data,
           };
         }
@@ -504,7 +610,7 @@ export function createWechatPayProvider(config: WechatPayProviderConfig): Paymen
             });
           }
 
-          const data = await requestWechat({
+          const { data, requestId } = await requestWechat({
             method: "POST",
             path: "/v3/pay/transactions/jsapi",
             operation: "write",
@@ -520,6 +626,7 @@ export function createWechatPayProvider(config: WechatPayProviderConfig): Paymen
               code: "provider_error",
               provider: WECHAT_PROVIDER_NAME,
               message: "WeChat Pay JSAPI response did not include prepay_id.",
+              requestId,
               raw: data,
             });
           }
@@ -528,7 +635,11 @@ export function createWechatPayProvider(config: WechatPayProviderConfig): Paymen
           const nonceStr = nonceFn();
           const pkg = `prepay_id=${prepayId}`;
           const paySignMessage = `${appId}\n${timeStamp}\n${nonceStr}\n${pkg}\n`;
-          const paySign = await rsaSignSha256(privateKey, paySignMessage, WECHAT_PROVIDER_NAME);
+          const paySign = await cryptoStore.rsaSignSha256(
+            privateKey,
+            paySignMessage,
+            WECHAT_PROVIDER_NAME,
+          );
 
           // `prepay_id` is NOT a `transaction_id` and cannot be passed to `/transactions/id/{id}`;
           // expose it inside `clientParams.package` and `raw`, while keeping `providerOrderId` undefined.
@@ -545,6 +656,7 @@ export function createWechatPayProvider(config: WechatPayProviderConfig): Paymen
               paySign,
             },
             expiresAt: expiresAtIso,
+            ...(requestId !== undefined ? { requestId } : {}),
             raw: data,
           };
         }
@@ -560,7 +672,7 @@ export function createWechatPayProvider(config: WechatPayProviderConfig): Paymen
           });
         }
 
-        const data = await requestWechat({
+        const { data, requestId } = await requestWechat({
           method: "POST",
           path: "/v3/pay/transactions/h5",
           operation: "write",
@@ -568,9 +680,7 @@ export function createWechatPayProvider(config: WechatPayProviderConfig): Paymen
             ...baseBody,
             scene_info: {
               payer_client_ip: clientIp,
-              h5_info: {
-                type: "Wap",
-              },
+              h5_info: customH5Info ?? { type: "Wap" },
             },
           },
         });
@@ -581,6 +691,7 @@ export function createWechatPayProvider(config: WechatPayProviderConfig): Paymen
             code: "provider_error",
             provider: WECHAT_PROVIDER_NAME,
             message: "WeChat Pay H5 response did not include h5_url.",
+            requestId,
             raw: data,
           });
         }
@@ -596,6 +707,7 @@ export function createWechatPayProvider(config: WechatPayProviderConfig): Paymen
           mode: "h5",
           checkoutUrl,
           expiresAt: expiresAtIso,
+          ...(requestId !== undefined ? { requestId } : {}),
           raw: data,
         };
       },
@@ -615,7 +727,7 @@ export function createWechatPayProvider(config: WechatPayProviderConfig): Paymen
           });
         }
 
-        const data = await requestWechat({
+        const { data, requestId } = await requestWechat({
           method: "POST",
           path: `/v3/pay/transactions/out-trade-no/${encodeURIComponent(outTradeNo)}/close`,
           operation: "write",
@@ -627,6 +739,7 @@ export function createWechatPayProvider(config: WechatPayProviderConfig): Paymen
           orderId: outTradeNo,
           providerOrderId: trimString(input.providerOrderId),
           closed: true,
+          ...(requestId !== undefined ? { requestId } : {}),
           raw: data,
         };
       },
@@ -693,7 +806,7 @@ export function createWechatPayProvider(config: WechatPayProviderConfig): Paymen
         const notifyUrl = trimString(input.notifyUrl) ?? defaultNotifyUrl;
         normalizeMetadata(input.metadata, WECHAT_PROVIDER_NAME);
 
-        const data = await requestWechat({
+        const { data, requestId } = await requestWechat({
           method: "POST",
           path: "/v3/refund/domestic/refunds",
           operation: "write",
@@ -717,6 +830,7 @@ export function createWechatPayProvider(config: WechatPayProviderConfig): Paymen
             code: "provider_error",
             provider: WECHAT_PROVIDER_NAME,
             message: "WeChat Pay refund response did not include refund_id.",
+            requestId,
             raw: data,
           });
         }
@@ -736,6 +850,7 @@ export function createWechatPayProvider(config: WechatPayProviderConfig): Paymen
               WECHAT_PROVIDER_NAME,
             ),
           },
+          ...(requestId !== undefined ? { requestId } : {}),
           raw: data,
         };
       },
@@ -751,7 +866,7 @@ export function createWechatPayProvider(config: WechatPayProviderConfig): Paymen
           });
         }
 
-        const data = await requestWechat({
+        const { data, requestId } = await requestWechat({
           method: "GET",
           path: `/v3/refund/domestic/refunds/${encodeURIComponent(outRefundNo)}`,
           operation: "read",
@@ -763,6 +878,7 @@ export function createWechatPayProvider(config: WechatPayProviderConfig): Paymen
             code: "provider_error",
             provider: WECHAT_PROVIDER_NAME,
             message: "WeChat Pay getRefund response did not include refund_id.",
+            requestId,
             raw: data,
           });
         }
@@ -782,6 +898,7 @@ export function createWechatPayProvider(config: WechatPayProviderConfig): Paymen
               WECHAT_PROVIDER_NAME,
             ),
           },
+          ...(requestId !== undefined ? { requestId } : {}),
           raw: data,
         };
       },

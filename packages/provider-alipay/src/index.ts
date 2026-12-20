@@ -30,19 +30,22 @@ import {
 } from "@paykeel/core";
 import {
   asString,
+  assertAllowedProviderOptionKeys,
   attachProviderMaxWebhookBodyBytes,
   concatBytes,
+  createCryptoKeyStore,
+  getProviderOptionsEntry,
   isRecord,
   type JsonRecord,
   normalizeBaseUrl,
   normalizeMetadata,
-  rsaSignSha256,
-  rsaVerifySha256,
   trimString,
   utf8ToBytes,
   validateMaxBodyBytes,
   validatePaymentType,
+  validateQuantity,
   validateTimeoutMs,
+  validateWebhookToleranceSeconds,
 } from "@paykeel/core/internal";
 import {
   ALIPAY_PROVIDER_NAME,
@@ -104,6 +107,11 @@ export interface AlipayProviderConfig {
    * verified whenever present on the HTTP response.
    */
   requireResponseSignature?: boolean;
+  /**
+   * Optional replay tolerance window in seconds for async webhook `notify_time` (UTC+8).
+   * Defaults to `0` (disabled) because Alipay retries notifications for up to 25 hours.
+   */
+  webhookToleranceSeconds?: number;
   /** Maximum allowed raw webhook payload size in bytes (`0` disables limit). Defaults to `1048576` (1 MiB). */
   maxWebhookBodyBytes?: number;
   /** Request timeout in milliseconds. Defaults to `15000`. */
@@ -163,6 +171,11 @@ export function createAlipayProvider(config: AlipayProviderConfig): PaymentProvi
     });
   }
   const requireResponseSignature = Boolean(config.requireResponseSignature);
+  const webhookToleranceSeconds = validateWebhookToleranceSeconds(
+    config.webhookToleranceSeconds,
+    ALIPAY_PROVIDER_NAME,
+    0,
+  );
   const maxWebhookBodyBytes = validateMaxBodyBytes(
     config.maxWebhookBodyBytes,
     ALIPAY_PROVIDER_NAME,
@@ -171,6 +184,8 @@ export function createAlipayProvider(config: AlipayProviderConfig): PaymentProvi
   const fetchImpl = config.fetch;
   const nowFn = config.now ?? (() => Date.now());
   const nonceFn = config.nonce ?? (() => globalThis.crypto.randomUUID());
+  // Per-provider-instance lazy WebCrypto key cache.
+  const cryptoStore = createCryptoKeyStore();
 
   async function buildAuthHeader(
     method: "GET" | "POST",
@@ -186,7 +201,7 @@ export function createAlipayProvider(config: AlipayProviderConfig): PaymentProvi
       ? `${lines.join("\n")}\n${appAuthToken}\n`
       : `${lines.join("\n")}\n`;
 
-    const sign = await rsaSignSha256(privateKey, signingContent, ALIPAY_PROVIDER_NAME);
+    const sign = await cryptoStore.rsaSignSha256(privateKey, signingContent, ALIPAY_PROVIDER_NAME);
     return `ALIPAY-SHA256withRSA ${authString},sign=${sign}`;
   }
 
@@ -198,6 +213,7 @@ export function createAlipayProvider(config: AlipayProviderConfig): PaymentProvi
           code: "signature_invalid",
           provider: ALIPAY_PROVIDER_NAME,
           statusCode: response.status,
+          requestId: response.requestId,
           message: "Missing alipay-signature header on Alipay OpenAPI V3 response.",
         });
       }
@@ -211,6 +227,7 @@ export function createAlipayProvider(config: AlipayProviderConfig): PaymentProvi
         code: "signature_invalid",
         provider: ALIPAY_PROVIDER_NAME,
         statusCode: response.status,
+        requestId: response.requestId,
         message: "Missing alipay-timestamp or alipay-nonce header on signed Alipay V3 response.",
       });
     }
@@ -220,7 +237,7 @@ export function createAlipayProvider(config: AlipayProviderConfig): PaymentProvi
       response.rawBytes,
       utf8ToBytes("\n"),
     );
-    const valid = await rsaVerifySha256(
+    const valid = await cryptoStore.rsaVerifySha256(
       alipayPublicKey,
       signBytes,
       signature,
@@ -231,6 +248,7 @@ export function createAlipayProvider(config: AlipayProviderConfig): PaymentProvi
         code: "signature_invalid",
         provider: ALIPAY_PROVIDER_NAME,
         statusCode: response.status,
+        requestId: response.requestId,
         message: "Alipay OpenAPI V3 synchronous response RSA2 signature verification failed.",
       });
     }
@@ -241,7 +259,7 @@ export function createAlipayProvider(config: AlipayProviderConfig): PaymentProvi
     path: string;
     operation: "read" | "write";
     body?: Record<string, unknown>;
-  }): Promise<{ data: JsonRecord; text: string }> {
+  }): Promise<{ data: JsonRecord; text: string; requestId?: string }> {
     const bodyText = options.body !== undefined ? JSON.stringify(options.body) : "";
     const requestNonce = nonceFn();
     const authorization = await buildAuthHeader(
@@ -273,6 +291,7 @@ export function createAlipayProvider(config: AlipayProviderConfig): PaymentProvi
       provider: ALIPAY_PROVIDER_NAME,
       fetch: fetchImpl,
     });
+    const requestId = response.requestId;
 
     await verifyResponseSignatureIfPresent(response);
 
@@ -289,6 +308,7 @@ export function createAlipayProvider(config: AlipayProviderConfig): PaymentProvi
           code: response.ok ? "provider_error" : mapHttpStatusToErrorCode(response.status),
           provider: ALIPAY_PROVIDER_NAME,
           statusCode: response.status,
+          requestId,
           message: `Alipay V3 returned a non-JSON response (HTTP ${response.status}).`,
           raw: response.rawText,
         });
@@ -303,12 +323,13 @@ export function createAlipayProvider(config: AlipayProviderConfig): PaymentProvi
         provider: ALIPAY_PROVIDER_NAME,
         statusCode: response.status,
         providerCode: errCode,
+        requestId,
         message: errMsg,
         raw: parsed,
       });
     }
 
-    return { data: parsed, text: response.rawText };
+    return { data: parsed, text: response.rawText, requestId };
   }
 
   return attachProviderMaxWebhookBodyBytes(
@@ -329,6 +350,52 @@ export function createAlipayProvider(config: AlipayProviderConfig): PaymentProvi
             ALIPAY_CAPABILITIES.oneTimePayment,
             "oneTimePayment",
           );
+        }
+        const quantity = validateQuantity(input.quantity, ALIPAY_PROVIDER_NAME);
+        if (quantity !== 1) {
+          throw new PaymentError({
+            code: "validation",
+            provider: ALIPAY_PROVIDER_NAME,
+            message:
+              "quantity > 1 is not supported by Alipay checkout; encode the total amount in money.amount instead.",
+          });
+        }
+        const alipayOptions = getProviderOptionsEntry(
+          input.providerOptions,
+          "alipay",
+          ALIPAY_PROVIDER_NAME,
+        );
+        if (alipayOptions) {
+          assertAllowedProviderOptionKeys(
+            alipayOptions,
+            ["target", "disablePayChannels"],
+            "alipay",
+            ALIPAY_PROVIDER_NAME,
+          );
+        }
+        let optionTarget: "page" | "wap" | undefined;
+        if (alipayOptions?.target !== undefined) {
+          if (alipayOptions.target !== "page" && alipayOptions.target !== "wap") {
+            throw new PaymentError({
+              code: "validation",
+              provider: ALIPAY_PROVIDER_NAME,
+              message: `Invalid providerOptions.alipay.target "${String(alipayOptions.target)}". Expected "page" or "wap".`,
+            });
+          }
+          optionTarget = alipayOptions.target;
+        }
+        let disablePayChannels: string | undefined;
+        if (alipayOptions?.disablePayChannels !== undefined) {
+          const trimmedChannels = trimString(alipayOptions.disablePayChannels);
+          if (!trimmedChannels) {
+            throw new PaymentError({
+              code: "validation",
+              provider: ALIPAY_PROVIDER_NAME,
+              message:
+                "providerOptions.alipay.disablePayChannels must be a non-empty comma-separated string.",
+            });
+          }
+          disablePayChannels = trimmedChannels;
         }
 
         if (!input.money) {
@@ -390,9 +457,10 @@ export function createAlipayProvider(config: AlipayProviderConfig): PaymentProvi
             ...(timeExpire ? { time_expire: timeExpire } : {}),
             ...(passbackParams ? { passback_params: passbackParams } : {}),
             ...(notifyUrl ? { notify_url: notifyUrl } : {}),
+            ...(disablePayChannels ? { disable_pay_channels: disablePayChannels } : {}),
           };
 
-          const { data } = await requestAlipay({
+          const { data, requestId } = await requestAlipay({
             method: "POST",
             path: "/v3/alipay/trade/precreate",
             operation: "write",
@@ -405,6 +473,7 @@ export function createAlipayProvider(config: AlipayProviderConfig): PaymentProvi
               code: "provider_error",
               provider: ALIPAY_PROVIDER_NAME,
               message: "Alipay precreate response did not include qr_code.",
+              requestId,
               raw: data,
             });
           }
@@ -417,13 +486,17 @@ export function createAlipayProvider(config: AlipayProviderConfig): PaymentProvi
             mode: "qrcode",
             qrCodeUrl: qrCode,
             expiresAt: expiresAtIso,
+            ...(requestId !== undefined ? { requestId } : {}),
             raw: data,
           };
         }
 
         // Official Alipay PC (`alipay.trade.page.pay`) and Mobile WAP (`alipay.trade.wap.pay`)
         // redirect flows (`pageExecute(..., "GET")`): build a locally RSA2-signed `gateway.do` URL.
-        const resolvedTarget = trimString(validatedMetadata?.alipay_target) ?? redirectTarget;
+        // Precedence: typed providerOptions.alipay.target > deprecated metadata.alipay_target >
+        // config.redirectTarget.
+        const legacyTarget = trimString(validatedMetadata?.alipay_target);
+        const resolvedTarget = optionTarget ?? legacyTarget ?? redirectTarget;
         if (resolvedTarget !== "page" && resolvedTarget !== "wap") {
           throw new PaymentError({
             code: "validation",
@@ -442,6 +515,7 @@ export function createAlipayProvider(config: AlipayProviderConfig): PaymentProvi
           ...(isWap && cancelUrl ? { quit_url: cancelUrl } : {}),
           ...(timeExpire ? { time_expire: timeExpire } : {}),
           ...(passbackParams ? { passback_params: passbackParams } : {}),
+          ...(disablePayChannels ? { disable_pay_channels: disablePayChannels } : {}),
         });
 
         const gatewayParams: Record<string, string | undefined> = {
@@ -459,7 +533,7 @@ export function createAlipayProvider(config: AlipayProviderConfig): PaymentProvi
         };
 
         const signContent = buildAlipayGatewayRequestSignContent(gatewayParams);
-        const sign = await rsaSignSha256(privateKey, signContent, ALIPAY_PROVIDER_NAME);
+        const sign = await cryptoStore.rsaSignSha256(privateKey, signContent, ALIPAY_PROVIDER_NAME);
 
         const query = new URLSearchParams();
         for (const [k, v] of Object.entries(gatewayParams)) {
@@ -492,7 +566,7 @@ export function createAlipayProvider(config: AlipayProviderConfig): PaymentProvi
           });
         }
 
-        const { data } = await requestAlipay({
+        const { data, requestId } = await requestAlipay({
           method: "POST",
           path: "/v3/alipay/trade/query",
           operation: "read",
@@ -544,6 +618,7 @@ export function createAlipayProvider(config: AlipayProviderConfig): PaymentProvi
           paidAt: sendPayDate ? toIsoFromAlipayTime(sendPayDate, nowFn()) : undefined,
           customerId: asString(data.buyer_open_id) ?? asString(data.buyer_user_id),
           metadata: decodePassbackParams(asString(data.passback_params)),
+          ...(requestId !== undefined ? { requestId } : {}),
           raw: data,
         };
       },
@@ -560,7 +635,7 @@ export function createAlipayProvider(config: AlipayProviderConfig): PaymentProvi
           });
         }
 
-        const { data } = await requestAlipay({
+        const { data, requestId } = await requestAlipay({
           method: "POST",
           path: "/v3/alipay/trade/close",
           operation: "write",
@@ -575,6 +650,7 @@ export function createAlipayProvider(config: AlipayProviderConfig): PaymentProvi
           orderId: asString(data.out_trade_no) ?? outTradeNo,
           providerOrderId: asString(data.trade_no) ?? tradeNo,
           closed: true,
+          ...(requestId !== undefined ? { requestId } : {}),
           raw: data,
         };
       },
@@ -611,7 +687,7 @@ export function createAlipayProvider(config: AlipayProviderConfig): PaymentProvi
         const reason = trimString(input.reason);
         normalizeMetadata(input.metadata, ALIPAY_PROVIDER_NAME);
         const refundAmount = fenToYuan(money.amount);
-        const { data } = await requestAlipay({
+        const { data, requestId } = await requestAlipay({
           method: "POST",
           path: "/v3/alipay/trade/refund",
           operation: "write",
@@ -627,18 +703,31 @@ export function createAlipayProvider(config: AlipayProviderConfig): PaymentProvi
         // Note: Alipay's `refund_fee` field in the response is the CUMULATIVE refunded total
         // across the entire order, NOT this single refund request's delta. Always preserve
         // `money.amount` as `RefundResult.money.amount`.
+        //
+        // `fund_change === "Y"`: Alipay confirms funds moved for this request -> succeeded.
+        // `fund_change === "N"`: can mean an idempotent replay of an already-succeeded refund OR
+        // an async bank-card refund still being processed. Only treat it as succeeded when the
+        // response also carries `gmt_refund_pay` (refund payment time); otherwise report pending
+        // and confirm via getRefund() (`REFUND_SUCCESS`) or the async refund notification.
         const fundChange = asString(data.fund_change);
+        let status: RefundStatus = "pending";
+        if (fundChange === "Y") {
+          status = "succeeded";
+        } else if (fundChange === "N" && asString(data.gmt_refund_pay)) {
+          status = "succeeded";
+        }
         return {
           provider: ALIPAY_PROVIDER_NAME,
           refundId,
           providerRefundId: asString(data.trade_no) ? `${data.trade_no}:${refundId}` : refundId,
           orderId: asString(data.out_trade_no) ?? outTradeNo,
           providerOrderId: asString(data.trade_no) ?? tradeNo,
-          status: fundChange === "Y" || fundChange === "N" ? "succeeded" : "pending",
+          status,
           money: {
             amount: money.amount,
             currency: "CNY",
           },
+          ...(requestId !== undefined ? { requestId } : {}),
           raw: data,
         };
       },
@@ -665,7 +754,7 @@ export function createAlipayProvider(config: AlipayProviderConfig): PaymentProvi
           });
         }
 
-        const { data } = await requestAlipay({
+        const { data, requestId } = await requestAlipay({
           method: "POST",
           path: "/v3/alipay/trade/fastpay/refund/query",
           operation: "read",
@@ -710,6 +799,7 @@ export function createAlipayProvider(config: AlipayProviderConfig): PaymentProvi
             amount: returnedRefundAmount ? yuanToFen(returnedRefundAmount) : 0,
             currency: "CNY",
           },
+          ...(requestId !== undefined ? { requestId } : {}),
           raw: data,
         };
       },
@@ -752,6 +842,8 @@ export function createAlipayProvider(config: AlipayProviderConfig): PaymentProvi
           alipayPublicKey,
           maxWebhookBodyBytes,
           nowFn,
+          webhookToleranceSeconds,
+          cryptoStore,
         });
       },
     },

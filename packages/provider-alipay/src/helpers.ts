@@ -111,10 +111,24 @@ export function buildAlipayNotifySignContent(params: URLSearchParams): string {
   return entries.map(([k, v]) => `${k}=${v}`).join("&");
 }
 
+/**
+ * Parses an Alipay CST timestamp (`"YYYY-MM-DD HH:mm:ss"`, UTC+8) into epoch milliseconds.
+ * Returns `undefined` for missing or malformed values.
+ */
+export function parseAlipayCstTime(raw: string | null | undefined): number | undefined {
+  if (!raw) return undefined;
+  const match = /^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2})(?:\.\d+)?$/.exec(raw.trim());
+  if (!match) return undefined;
+  const ms = Date.parse(`${match[1]}T${match[2]}+08:00`);
+  return Number.isFinite(ms) ? ms : undefined;
+}
+
 export function encodePassbackParams(
   metadata: Record<string, string> | undefined,
 ): string | undefined {
   if (!metadata) return undefined;
+  // `alipay_target` is a deprecated control key historically stored in metadata; never forward it
+  // to Alipay passback_params (use providerOptions.alipay.target instead).
   const entries = Object.entries(metadata).filter(([k]) => k !== "alipay_target");
   if (entries.length === 0) return undefined;
   const encoded = encodeURIComponent(JSON.stringify(Object.fromEntries(entries)));

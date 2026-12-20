@@ -35,7 +35,16 @@ export function resolveCreemMode(apiKey: string, mode?: CreemMode): CreemMode {
       message: `Creem API key prefix indicates "${keyMode}" mode, which conflicts with configured mode "${validatedMode}".`,
     });
   }
-  return validatedMode ?? keyMode ?? "live";
+  if (!validatedMode && !keyMode) {
+    // Never silently default unknown-prefix keys to live production. Require explicit mode.
+    throw new PaymentError({
+      code: "validation",
+      provider: CREEM_PROVIDER_NAME,
+      message:
+        'Unrecognized Creem apiKey prefix (expected "creem_test_" or "creem_live_"). Pass mode: "test" or "live" explicitly.',
+    });
+  }
+  return validatedMode ?? keyMode!;
 }
 
 /**
@@ -112,7 +121,7 @@ export function mapCreemSubscriptionStatus(rawStatus: string | undefined): Subsc
   }
 }
 
-export function normalizeCreemSubscription(raw: JsonRecord): Subscription {
+export function normalizeCreemSubscription(raw: JsonRecord, requestId?: string): Subscription {
   const rawStatus = asString(raw.status);
   const status = mapCreemSubscriptionStatus(rawStatus);
   const cancelAtPeriodEnd =
@@ -150,6 +159,7 @@ export function normalizeCreemSubscription(raw: JsonRecord): Subscription {
     interval,
     intervalCount,
     metadata,
+    ...(requestId !== undefined ? { requestId } : {}),
     raw,
   };
 }

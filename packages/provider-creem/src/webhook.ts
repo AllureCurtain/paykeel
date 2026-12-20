@@ -8,6 +8,7 @@ import {
 import {
   asNumber,
   asString,
+  type CryptoKeyStore,
   hexToBytes,
   hmacSha256Verify,
   isRecord,
@@ -64,6 +65,8 @@ function resolveCreemWebhookType(
       if (refundStatus === "pending") return undefined;
       return "refund.succeeded";
     }
+    case "dispute.created":
+      return "dispute.created";
     default:
       return undefined;
   }
@@ -74,6 +77,10 @@ export interface VerifyCreemWebhookContext {
   expectedMode: CreemMode;
   maxWebhookBodyBytes?: number;
   nowFn: () => number;
+  /** Optional replay tolerance in seconds for signed `created_at` (default 0 = disabled). */
+  webhookToleranceSeconds?: number;
+  /** Optional per-provider-instance lazy key cache. */
+  cryptoStore?: CryptoKeyStore;
 }
 
 export async function verifyAndParseCreemWebhook(
@@ -108,7 +115,14 @@ export async function verifyAndParseCreemWebhook(
       cause,
     });
   }
-  const valid = await hmacSha256Verify(ctx.webhookSecret, rawBytes, sigBytes, CREEM_PROVIDER_NAME);
+  const valid = ctx.cryptoStore
+    ? await ctx.cryptoStore.hmacSha256Verify(
+        ctx.webhookSecret,
+        rawBytes,
+        sigBytes,
+        CREEM_PROVIDER_NAME,
+      )
+    : await hmacSha256Verify(ctx.webhookSecret, rawBytes, sigBytes, CREEM_PROVIDER_NAME);
   if (!valid) {
     throw new PaymentError({
       code: "signature_invalid",
@@ -131,6 +145,30 @@ export async function verifyAndParseCreemWebhook(
       message: "Creem webhook body is not valid JSON.",
       cause,
     });
+  }
+
+  // Optional replay-window check based on the signed `created_at` field. Defaults to 0
+  // (disabled) to tolerate legitimate provider retries of delayed events.
+  const toleranceSeconds = ctx.webhookToleranceSeconds ?? 0;
+  if (toleranceSeconds > 0) {
+    const createdAtIso = toIsoTimestamp(payload.created_at);
+    const createdAtMs = createdAtIso ? Date.parse(createdAtIso) : Number.NaN;
+    if (!Number.isFinite(createdAtMs)) {
+      throw new PaymentError({
+        code: "signature_invalid",
+        provider: CREEM_PROVIDER_NAME,
+        message: "Creem webhook created_at is missing or malformed for replay-window validation.",
+        raw: payload,
+      });
+    }
+    if (Math.abs(ctx.nowFn() - createdAtMs) > toleranceSeconds * 1000) {
+      throw new PaymentError({
+        code: "signature_invalid",
+        provider: CREEM_PROVIDER_NAME,
+        message: `Creem webhook created_at is outside the ${toleranceSeconds}s replay tolerance window.`,
+        raw: payload,
+      });
+    }
   }
 
   const eventId = asString(payload.id);

@@ -44,6 +44,7 @@ export function assertStripeLivemode(
   expectedMode: StripeMode | undefined,
   payload: JsonRecord,
   context: string,
+  requestId?: string,
 ): void {
   if (!expectedMode || typeof payload.livemode !== "boolean") return;
   const expectedLive = expectedMode === "live";
@@ -52,6 +53,7 @@ export function assertStripeLivemode(
       code: "validation",
       provider: STRIPE_PROVIDER_NAME,
       message: `Stripe livemode mismatch in ${context}.`,
+      requestId,
     });
   }
 }
@@ -164,6 +166,87 @@ export function parseStripeSignatureHeader(header: string): {
   return { timestamp, v1Signatures };
 }
 
+export interface StripeInvoicePaymentRefs {
+  paymentIntentId?: string;
+  chargeId?: string;
+  expandedPaymentIntent?: JsonRecord;
+  expandedCharge?: JsonRecord;
+}
+
+/**
+ * Extracts the PaymentIntent / Charge associated with a Stripe Invoice across API versions.
+ *
+ * - `2025-03-31.basil` and newer: `invoice.payments.data[].payment.payment_intent` / `.charge`
+ * - `2025-02-24.acacia` and older: `invoice.payment_intent` / `invoice.charge`
+ */
+export function extractStripeInvoicePaymentRefs(
+  invoice: JsonRecord | undefined,
+): StripeInvoicePaymentRefs {
+  const refs: StripeInvoicePaymentRefs = {};
+  if (!invoice) return refs;
+
+  const payments =
+    isRecord(invoice.payments) && Array.isArray(invoice.payments.data) ? invoice.payments.data : [];
+  for (const entry of payments) {
+    if (!isRecord(entry)) continue;
+    const payment = isRecord(entry.payment) ? entry.payment : undefined;
+    if (!payment) continue;
+
+    if (!refs.paymentIntentId) {
+      const piRaw = payment.payment_intent;
+      const piId = stringOrId(piRaw);
+      if (piId) {
+        refs.paymentIntentId = piId;
+        if (isRecord(piRaw)) refs.expandedPaymentIntent = piRaw;
+      }
+    }
+    if (!refs.chargeId) {
+      const chargeRaw = payment.charge;
+      const chargeId = stringOrId(chargeRaw);
+      if (chargeId) {
+        refs.chargeId = chargeId;
+        if (isRecord(chargeRaw)) refs.expandedCharge = chargeRaw;
+      }
+    }
+    if (refs.paymentIntentId && refs.chargeId) break;
+  }
+
+  if (!refs.paymentIntentId) {
+    const legacyPi = invoice.payment_intent;
+    const piId = stringOrId(legacyPi);
+    if (piId) {
+      refs.paymentIntentId = piId;
+      if (isRecord(legacyPi)) refs.expandedPaymentIntent = legacyPi;
+    }
+  }
+  if (!refs.chargeId) {
+    const legacyCharge = invoice.charge;
+    const chargeId = stringOrId(legacyCharge);
+    if (chargeId) {
+      refs.chargeId = chargeId;
+      if (isRecord(legacyCharge)) refs.expandedCharge = legacyCharge;
+    }
+  }
+  return refs;
+}
+
+export function extractRefundedAmountFromInvoice(invoice: JsonRecord | undefined): number {
+  if (!invoice) return 0;
+  const refs = extractStripeInvoicePaymentRefs(invoice);
+  const fromInvoice = asNumber(invoice.amount_refunded) ?? 0;
+  const fromPi = extractRefundedAmountFromPaymentIntent(refs.expandedPaymentIntent);
+  const fromCharge = refs.expandedCharge ? (asNumber(refs.expandedCharge.amount_refunded) ?? 0) : 0;
+  return Math.max(fromInvoice, fromPi, fromCharge);
+}
+
+export function extractInvoiceSubscriptionId(invoice: JsonRecord | undefined): string | undefined {
+  if (!invoice) return undefined;
+  const parent = isRecord(invoice.parent) ? invoice.parent : undefined;
+  const subscriptionDetails =
+    parent && isRecord(parent.subscription_details) ? parent.subscription_details : undefined;
+  return stringOrId(invoice.subscription) ?? stringOrId(subscriptionDetails?.subscription);
+}
+
 export function extractRefundedAmountFromPaymentIntent(pi: JsonRecord | undefined): number {
   if (!pi) return 0;
   const latestCharge = isRecord(pi.latest_charge) ? pi.latest_charge : undefined;
@@ -208,7 +291,7 @@ export function extractSubscriptionPeriodStart(raw: JsonRecord): string | undefi
   return unixSecondsToIso(firstItem?.current_period_start);
 }
 
-export function normalizeStripeSubscription(raw: JsonRecord): Subscription {
+export function normalizeStripeSubscription(raw: JsonRecord, requestId?: string): Subscription {
   const status = mapStripeSubscriptionStatus(asString(raw.status));
   const cancelAtPeriodEnd =
     status !== "canceled" && Boolean(raw.cancel_at_period_end || raw.cancel_at);
@@ -231,6 +314,7 @@ export function normalizeStripeSubscription(raw: JsonRecord): Subscription {
     interval: mapStripeInterval(recurring?.interval),
     intervalCount: asNumber(recurring?.interval_count),
     metadata,
+    ...(requestId ? { requestId } : {}),
     raw,
   };
 }

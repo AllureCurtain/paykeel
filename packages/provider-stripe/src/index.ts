@@ -30,7 +30,9 @@ import {
 import {
   asNumber,
   asString,
+  assertAllowedProviderOptionKeys,
   attachProviderMaxWebhookBodyBytes,
+  getProviderOptionsEntry,
   isRecord,
   type JsonRecord,
   normalizeBaseUrl,
@@ -40,8 +42,10 @@ import {
   trimString,
   unixSecondsToIso,
   validateBillingInterval,
+  validateIdempotencyKey,
   validateMaxBodyBytes,
   validatePaymentType,
+  validateQuantity,
   validateTimeoutMs,
   validateWebhookToleranceSeconds,
 } from "@paykeel/core/internal";
@@ -49,21 +53,53 @@ import {
   applyRefundOrderStatus,
   assertStripeLivemode,
   encodeStripeParams,
+  extractInvoiceSubscriptionId,
   extractPaidAtFromInvoice,
   extractPaidAtFromPaymentIntent,
+  extractRefundedAmountFromInvoice,
   extractRefundedAmountFromPaymentIntent,
+  extractStripeInvoicePaymentRefs,
   mapStripeRefundReason,
   mapStripeRefundStatus,
   normalizeStripeSubscription,
   resolveStripeMode,
   STRIPE_PROVIDER_NAME,
+  type StripeInvoicePaymentRefs,
   type StripeMode,
 } from "./helpers.js";
 import { verifyAndParseStripeWebhook } from "./webhook.js";
 
 const DEFAULT_API_BASE = "https://api.stripe.com";
-const DEFAULT_API_VERSION = "2025-02-24.acacia";
+const DEFAULT_API_VERSION = "2026-11-18.endive";
 const DEFAULT_WEBHOOK_TOLERANCE_SECONDS = 300;
+const ALLOWED_STRIPE_CHECKOUT_OPTIONS = [
+  "trialDays",
+  "allowPromotionCodes",
+  "automaticTax",
+  "locale",
+  "integrationIdentifier",
+] as const;
+const INVOICE_PAYMENT_EXPAND = "expand[]=payments.data.payment.payment_intent.latest_charge";
+const stripeTextEncoder = new TextEncoder();
+
+function generateIntegrationSuffix(): string {
+  const bytes = new Uint8Array(4);
+  crypto.getRandomValues(bytes);
+  let suffix = "";
+  for (const byte of bytes) {
+    suffix += byte.toString(16).padStart(2, "0");
+  }
+  return suffix;
+}
+
+function fnv1aHex(value: string): string {
+  let hash = 0x811c9dc5;
+  for (let index = 0; index < value.length; index += 1) {
+    hash ^= value.charCodeAt(index);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 0).toString(16).padStart(8, "0");
+}
 
 export const STRIPE_CAPABILITIES = freezeCapabilities({
   checkoutModes: ["redirect"],
@@ -84,8 +120,14 @@ export interface StripeProviderConfig {
   webhookSecret: string;
   /** Explicit runtime mode. When provided, must match the API key prefix and incoming webhook `livemode`. */
   mode?: StripeMode;
-  /** Pinned Stripe-Version header. Defaults to `2025-02-24.acacia`. */
+  /** Pinned Stripe-Version header. Defaults to `2026-11-18.endive`. */
   apiVersion?: string;
+  /**
+   * Base identifier sent as `integration_identifier` on `checkout.sessions.create`. A random
+   * 8-character suffix is appended per provider instance (e.g. `paykeel_9f3a1c2b`). Can be
+   * overridden per checkout via `providerOptions.stripe.integrationIdentifier`.
+   */
+  integrationIdentifier?: string;
   /** Custom API base URL (defaults to `https://api.stripe.com`). */
   baseUrl?: string;
   /** Maximum allowed clock skew for `Stripe-Signature` timestamps in seconds. Defaults to `300`. */
@@ -134,6 +176,47 @@ export function createStripeProvider(config: StripeProviderConfig): PaymentProvi
     }
     apiVersion = trimmedApiVersion;
   }
+
+  const integrationSuffix = generateIntegrationSuffix();
+  function resolveIntegrationIdentifier(rawBase: unknown, context: string): string {
+    if (rawBase !== undefined && typeof rawBase !== "string") {
+      throw new PaymentError({
+        code: "validation",
+        provider: STRIPE_PROVIDER_NAME,
+        message: `${context} must be a non-empty string.`,
+      });
+    }
+    const base = rawBase === undefined ? "paykeel" : trimString(rawBase);
+    if (!base) {
+      throw new PaymentError({
+        code: "validation",
+        provider: STRIPE_PROVIDER_NAME,
+        message: `${context} must be a non-empty string.`,
+      });
+    }
+    if (!/^[A-Za-z0-9_-]+$/.test(base)) {
+      throw new PaymentError({
+        code: "validation",
+        provider: STRIPE_PROVIDER_NAME,
+        message: `${context} may contain only letters, digits, underscores, and hyphens.`,
+      });
+    }
+    const identifier = `${base}_${integrationSuffix}`;
+    if (stripeTextEncoder.encode(identifier).length > 255) {
+      throw new PaymentError({
+        code: "validation",
+        provider: STRIPE_PROVIDER_NAME,
+        message: `${context} must not exceed 255 UTF-8 bytes after the random suffix is appended.`,
+      });
+    }
+    return identifier;
+  }
+
+  const integrationIdentifier = resolveIntegrationIdentifier(
+    config.integrationIdentifier,
+    "Stripe integrationIdentifier",
+  );
+
   const baseUrl = normalizeBaseUrl(config.baseUrl, DEFAULT_API_BASE, STRIPE_PROVIDER_NAME);
   const webhookToleranceSeconds = validateWebhookToleranceSeconds(
     config.webhookToleranceSeconds,
@@ -148,13 +231,26 @@ export function createStripeProvider(config: StripeProviderConfig): PaymentProvi
   const fetchImpl = config.fetch;
   const nowFn = config.now ?? (() => Date.now());
 
+  function resolveIdempotencyKey(override: unknown, fallback: string): string {
+    const validatedOverride = validateIdempotencyKey(override, STRIPE_PROVIDER_NAME);
+    const validated = validateIdempotencyKey(validatedOverride ?? fallback, STRIPE_PROVIDER_NAME);
+    if (!validated) {
+      throw new PaymentError({
+        code: "validation",
+        provider: STRIPE_PROVIDER_NAME,
+        message: "idempotencyKey must be a non-empty string.",
+      });
+    }
+    return validated;
+  }
+
   async function requestStripe(options: {
     method: "GET" | "POST" | "DELETE";
     path: string;
     operation: "read" | "write";
     params?: Record<string, unknown>;
     idempotencyKey?: string;
-  }): Promise<JsonRecord> {
+  }): Promise<{ data: JsonRecord; requestId?: string }> {
     const headers: Record<string, string> = {
       Authorization: `Bearer ${apiKey}`,
       "Stripe-Version": apiVersion,
@@ -180,6 +276,7 @@ export function createStripeProvider(config: StripeProviderConfig): PaymentProvi
       provider: STRIPE_PROVIDER_NAME,
       fetch: fetchImpl,
     });
+    const requestId = response.requestId;
 
     let parsed: JsonRecord;
     try {
@@ -190,6 +287,7 @@ export function createStripeProvider(config: StripeProviderConfig): PaymentProvi
         code: mapHttpStatusToErrorCode(response.status),
         provider: STRIPE_PROVIDER_NAME,
         statusCode: response.status,
+        requestId,
         message: `Stripe returned a non-JSON response (HTTP ${response.status}).`,
         raw: response.rawText,
       });
@@ -204,13 +302,93 @@ export function createStripeProvider(config: StripeProviderConfig): PaymentProvi
         provider: STRIPE_PROVIDER_NAME,
         statusCode: response.status,
         providerCode: errCode,
+        requestId,
         message: errMsg,
         raw: parsed,
       });
     }
 
-    assertStripeLivemode(expectedMode, parsed, options.path);
-    return parsed;
+    assertStripeLivemode(expectedMode, parsed, options.path, requestId);
+    return requestId ? { data: parsed, requestId } : { data: parsed };
+  }
+
+  async function fetchInvoice(
+    invoiceId: string,
+  ): Promise<{ data: JsonRecord; requestId?: string }> {
+    return requestStripe({
+      method: "GET",
+      path: `/v1/invoices/${encodeURIComponent(invoiceId)}?${INVOICE_PAYMENT_EXPAND}`,
+      operation: "read",
+    });
+  }
+
+  interface ResolvedInvoicePayment {
+    invoice?: JsonRecord;
+    invoiceId?: string;
+    paymentIntent?: JsonRecord;
+    charge?: JsonRecord;
+    refs: StripeInvoicePaymentRefs;
+    refundedAmount: number;
+    requestId?: string;
+  }
+
+  async function resolveInvoicePayment(
+    rawInvoice: unknown,
+    options: { resolvePaymentDetails?: boolean } = {},
+  ): Promise<ResolvedInvoicePayment> {
+    const resolveDetails = options.resolvePaymentDetails ?? true;
+    let invoice = isRecord(rawInvoice) ? rawInvoice : undefined;
+    const invoiceId = stringOrId(rawInvoice) ?? (invoice ? asString(invoice.id) : undefined);
+    let requestId: string | undefined;
+    let refs = extractStripeInvoicePaymentRefs(invoice);
+
+    if (invoiceId && (!invoice || (!refs.paymentIntentId && !refs.chargeId))) {
+      const fetched = await fetchInvoice(invoiceId);
+      requestId = fetched.requestId;
+      invoice = invoice ? { ...invoice, ...fetched.data } : fetched.data;
+      refs = extractStripeInvoicePaymentRefs(invoice);
+    }
+
+    let paymentIntent = refs.expandedPaymentIntent;
+    let charge = refs.expandedCharge;
+    let refundedAmount = extractRefundedAmountFromInvoice(invoice);
+
+    if (resolveDetails) {
+      if (refs.paymentIntentId && (!paymentIntent || !isRecord(paymentIntent.latest_charge))) {
+        const fetchedPi = await requestStripe({
+          method: "GET",
+          path: `/v1/payment_intents/${encodeURIComponent(refs.paymentIntentId)}?expand[]=latest_charge`,
+          operation: "read",
+        });
+        requestId = fetchedPi.requestId ?? requestId;
+        paymentIntent = fetchedPi.data;
+        refs = { ...refs, expandedPaymentIntent: paymentIntent };
+      }
+      if (!charge && refs.chargeId && !paymentIntent) {
+        const fetchedCharge = await requestStripe({
+          method: "GET",
+          path: `/v1/charges/${encodeURIComponent(refs.chargeId)}`,
+          operation: "read",
+        });
+        requestId = fetchedCharge.requestId ?? requestId;
+        charge = fetchedCharge.data;
+      }
+      refundedAmount = Math.max(
+        refundedAmount,
+        extractRefundedAmountFromPaymentIntent(paymentIntent),
+        charge ? (asNumber(charge.amount_refunded) ?? 0) : 0,
+      );
+    }
+
+    return { invoice, invoiceId, paymentIntent, charge, refs, refundedAmount, requestId };
+  }
+
+  function mapInvoiceStatus(invoice: JsonRecord): OrderStatus {
+    const status = asString(invoice.status);
+    if (status === "paid") return "succeeded";
+    if (status === "void") return "closed";
+    if (status === "uncollectible") return "failed";
+    return "pending";
   }
 
   return attachProviderMaxWebhookBodyBytes(
@@ -276,6 +454,96 @@ export function createStripeProvider(config: StripeProviderConfig): PaymentProvi
           });
         }
 
+        const quantity = validateQuantity(input.quantity, STRIPE_PROVIDER_NAME);
+        const rawOptions = getProviderOptionsEntry(
+          input.providerOptions,
+          "stripe",
+          STRIPE_PROVIDER_NAME,
+        );
+        if (rawOptions) {
+          assertAllowedProviderOptionKeys(
+            rawOptions,
+            ALLOWED_STRIPE_CHECKOUT_OPTIONS,
+            "stripe",
+            STRIPE_PROVIDER_NAME,
+          );
+        }
+
+        let trialDays: number | undefined;
+        if (rawOptions?.trialDays !== undefined) {
+          if (
+            typeof rawOptions.trialDays !== "number" ||
+            !Number.isSafeInteger(rawOptions.trialDays) ||
+            rawOptions.trialDays <= 0
+          ) {
+            throw new PaymentError({
+              code: "validation",
+              provider: STRIPE_PROVIDER_NAME,
+              message: "providerOptions.stripe.trialDays must be a positive safe integer.",
+            });
+          }
+          if (paymentType !== "subscription") {
+            throw new PaymentError({
+              code: "validation",
+              provider: STRIPE_PROVIDER_NAME,
+              message:
+                "providerOptions.stripe.trialDays is only supported for subscription checkouts.",
+            });
+          }
+          trialDays = rawOptions.trialDays;
+        }
+
+        let allowPromotionCodes: boolean | undefined;
+        if (rawOptions?.allowPromotionCodes !== undefined) {
+          if (typeof rawOptions.allowPromotionCodes !== "boolean") {
+            throw new PaymentError({
+              code: "validation",
+              provider: STRIPE_PROVIDER_NAME,
+              message: "providerOptions.stripe.allowPromotionCodes must be a boolean.",
+            });
+          }
+          allowPromotionCodes = rawOptions.allowPromotionCodes;
+        }
+
+        let automaticTax: boolean | undefined;
+        if (rawOptions?.automaticTax !== undefined) {
+          if (typeof rawOptions.automaticTax !== "boolean") {
+            throw new PaymentError({
+              code: "validation",
+              provider: STRIPE_PROVIDER_NAME,
+              message: "providerOptions.stripe.automaticTax must be a boolean.",
+            });
+          }
+          automaticTax = rawOptions.automaticTax;
+        }
+
+        let locale: string | undefined;
+        if (rawOptions?.locale !== undefined) {
+          if (typeof rawOptions.locale !== "string") {
+            throw new PaymentError({
+              code: "validation",
+              provider: STRIPE_PROVIDER_NAME,
+              message: "providerOptions.stripe.locale must be a non-empty string.",
+            });
+          }
+          locale = trimString(rawOptions.locale);
+          if (!locale) {
+            throw new PaymentError({
+              code: "validation",
+              provider: STRIPE_PROVIDER_NAME,
+              message: "providerOptions.stripe.locale must be a non-empty string.",
+            });
+          }
+        }
+
+        let checkoutIntegrationIdentifier = integrationIdentifier;
+        if (rawOptions?.integrationIdentifier !== undefined) {
+          checkoutIntegrationIdentifier = resolveIntegrationIdentifier(
+            rawOptions.integrationIdentifier,
+            "providerOptions.stripe.integrationIdentifier",
+          );
+        }
+
         const customerId = trimString(input.customerId);
         const customerEmail = trimString(input.customerEmail);
         const cancelUrl = trimString(input.cancelUrl);
@@ -287,7 +555,7 @@ export function createStripeProvider(config: StripeProviderConfig): PaymentProvi
         };
 
         const lineItem = productId
-          ? { price: productId, quantity: 1 }
+          ? { price: productId, quantity }
           : {
               price_data: {
                 currency: validatedMoney!.currency.toLowerCase(),
@@ -304,7 +572,7 @@ export function createStripeProvider(config: StripeProviderConfig): PaymentProvi
                     }
                   : {}),
               },
-              quantity: 1,
+              quantity,
             };
 
         const params: Record<string, unknown> = {
@@ -316,10 +584,23 @@ export function createStripeProvider(config: StripeProviderConfig): PaymentProvi
           customer_email: customerId ? undefined : customerEmail,
           line_items: [lineItem],
           metadata,
+          integration_identifier: checkoutIntegrationIdentifier,
         };
+        if (allowPromotionCodes !== undefined) {
+          params.allow_promotion_codes = allowPromotionCodes;
+        }
+        if (automaticTax !== undefined) {
+          params.automatic_tax = { enabled: automaticTax };
+        }
+        if (locale) {
+          params.locale = locale;
+        }
 
         if (paymentType === "subscription") {
-          params.subscription_data = { metadata };
+          params.subscription_data = {
+            metadata,
+            ...(trialDays !== undefined ? { trial_period_days: trialDays } : {}),
+          };
         } else {
           params.payment_intent_data = { metadata };
         }
@@ -338,12 +619,16 @@ export function createStripeProvider(config: StripeProviderConfig): PaymentProvi
           params.expires_at = expSeconds;
         }
 
-        const data = await requestStripe({
+        const idempotencyKey = resolveIdempotencyKey(
+          input.idempotencyKey,
+          `paykeel:checkout:${orderId}`,
+        );
+        const { data, requestId } = await requestStripe({
           method: "POST",
           path: "/v1/checkout/sessions",
           operation: "write",
           params,
-          idempotencyKey: `paykeel:checkout:${orderId}`,
+          idempotencyKey,
         });
 
         const sessionId = asString(data.id);
@@ -352,6 +637,7 @@ export function createStripeProvider(config: StripeProviderConfig): PaymentProvi
           throw new PaymentError({
             code: "provider_error",
             provider: STRIPE_PROVIDER_NAME,
+            requestId,
             message: "Stripe checkout session response did not include id or url.",
             raw: data,
           });
@@ -364,6 +650,7 @@ export function createStripeProvider(config: StripeProviderConfig): PaymentProvi
           mode,
           checkoutUrl,
           expiresAt: unixSecondsToIso(data.expires_at),
+          ...(requestId ? { requestId } : {}),
           raw: data,
         };
       },
@@ -374,13 +661,14 @@ export function createStripeProvider(config: StripeProviderConfig): PaymentProvi
           throw new PaymentError({
             code: "validation",
             provider: STRIPE_PROVIDER_NAME,
-            message: "providerOrderId (cs_... or pi_...) is required for Stripe getOrder().",
+            message:
+              "providerOrderId (cs_..., pi_..., or in_...) is required for Stripe getOrder().",
           });
         }
         const fallbackOrderId = trimString(input.orderId);
 
         if (id.startsWith("pi_")) {
-          const pi = await requestStripe({
+          const { data: pi, requestId } = await requestStripe({
             method: "GET",
             path: `/v1/payment_intents/${encodeURIComponent(id)}?expand[]=latest_charge`,
             operation: "read",
@@ -407,7 +695,76 @@ export function createStripeProvider(config: StripeProviderConfig): PaymentProvi
             paidAt: baseStatus === "succeeded" ? extractPaidAtFromPaymentIntent(pi) : undefined,
             customerId: stringOrId(pi.customer),
             metadata,
+            ...(requestId ? { requestId } : {}),
             raw: pi,
+          };
+        }
+
+        if (id.startsWith("in_")) {
+          const resolved = await resolveInvoicePayment(id);
+          const invoice = resolved.invoice;
+          if (!invoice) {
+            throw new PaymentError({
+              code: "provider_error",
+              provider: STRIPE_PROVIDER_NAME,
+              requestId: resolved.requestId,
+              message: `Stripe invoice "${id}" response did not include invoice data.`,
+            });
+          }
+          const metadata = toStringRecord(invoice.metadata);
+          const parent = isRecord(invoice.parent) ? invoice.parent : undefined;
+          const parentSubDetails =
+            parent && isRecord(parent.subscription_details)
+              ? parent.subscription_details
+              : undefined;
+          const subDetailsMeta = toStringRecord(parentSubDetails?.metadata);
+          const mergedMetadata = { ...subDetailsMeta, ...metadata };
+
+          let baseStatus = mapInvoiceStatus(invoice);
+          if (baseStatus === "pending" && resolved.paymentIntent?.status === "canceled") {
+            baseStatus = "closed";
+          } else if (
+            baseStatus === "pending" &&
+            resolved.paymentIntent?.status === "requires_payment_method" &&
+            resolved.paymentIntent.last_payment_error
+          ) {
+            baseStatus = "failed";
+          }
+
+          const amount =
+            asNumber(invoice.amount_paid) ??
+            asNumber(invoice.amount_due) ??
+            asNumber(invoice.total) ??
+            asNumber(invoice.subtotal) ??
+            asNumber(invoice.amount) ??
+            0;
+          const refundedAmount = Math.max(
+            resolved.refundedAmount,
+            extractRefundedAmountFromInvoice(invoice),
+          );
+          const currency = normalizeCurrency(
+            asString(invoice.currency) ?? asString(resolved.paymentIntent?.currency) ?? "USD",
+            STRIPE_PROVIDER_NAME,
+          );
+
+          return {
+            provider: STRIPE_PROVIDER_NAME,
+            orderId: mergedMetadata.order_id ?? mergedMetadata.orderId ?? fallbackOrderId ?? id,
+            providerOrderId: asString(invoice.id) ?? id,
+            status: applyRefundOrderStatus(baseStatus, amount, refundedAmount),
+            money: { amount, currency },
+            refundedAmount,
+            paidAt:
+              baseStatus === "succeeded"
+                ? (extractPaidAtFromInvoice(invoice) ??
+                  extractPaidAtFromPaymentIntent(resolved.paymentIntent))
+                : undefined,
+            customerId:
+              stringOrId(invoice.customer) ?? stringOrId(resolved.paymentIntent?.customer),
+            subscriptionId: extractInvoiceSubscriptionId(invoice),
+            metadata: mergedMetadata,
+            ...(resolved.requestId ? { requestId: resolved.requestId } : {}),
+            raw: invoice,
           };
         }
 
@@ -415,11 +772,11 @@ export function createStripeProvider(config: StripeProviderConfig): PaymentProvi
           throw new PaymentError({
             code: "validation",
             provider: STRIPE_PROVIDER_NAME,
-            message: `Invalid Stripe providerOrderId "${id}". Expected cs_... or pi_... identifier.`,
+            message: `Invalid Stripe providerOrderId "${id}". Expected cs_..., pi_..., or in_... identifier.`,
           });
         }
 
-        const session = await requestStripe({
+        const { data: session, requestId } = await requestStripe({
           method: "GET",
           path: `/v1/checkout/sessions/${encodeURIComponent(id)}?expand[]=payment_intent.latest_charge&expand[]=invoice`,
           operation: "read",
@@ -427,29 +784,47 @@ export function createStripeProvider(config: StripeProviderConfig): PaymentProvi
 
         const metadata = toStringRecord(session.metadata);
         const paymentIntent = isRecord(session.payment_intent) ? session.payment_intent : undefined;
-        const invoice = isRecord(session.invoice) ? session.invoice : undefined;
+        const inlineInvoice = isRecord(session.invoice) ? session.invoice : undefined;
+        const invoicePayment =
+          !paymentIntent && session.invoice !== undefined && session.invoice !== null
+            ? await resolveInvoicePayment(session.invoice)
+            : undefined;
+        const effectiveInvoice = invoicePayment?.invoice ?? inlineInvoice;
+        const effectivePi = paymentIntent ?? invoicePayment?.paymentIntent;
         const paymentStatus = asString(session.payment_status);
         const sessionStatus = asString(session.status);
 
         let baseStatus: OrderStatus = "pending";
         if (paymentStatus === "paid" || paymentStatus === "no_payment_required") {
           baseStatus = "succeeded";
-        } else if (sessionStatus === "expired" || paymentIntent?.status === "canceled") {
+        } else if (sessionStatus === "expired" || effectivePi?.status === "canceled") {
           baseStatus = "closed";
         } else if (
-          paymentIntent?.status === "requires_payment_method" &&
-          paymentIntent.last_payment_error
+          effectivePi?.status === "requires_payment_method" &&
+          effectivePi.last_payment_error
         ) {
           baseStatus = "failed";
         }
 
-        const amount = asNumber(session.amount_total) ?? asNumber(paymentIntent?.amount) ?? 0;
-        const refundedAmount = extractRefundedAmountFromPaymentIntent(paymentIntent);
+        const amount =
+          asNumber(session.amount_total) ??
+          asNumber(effectivePi?.amount) ??
+          (effectiveInvoice ? asNumber(effectiveInvoice.amount_paid) : undefined) ??
+          0;
+        const refundedAmount = Math.max(
+          extractRefundedAmountFromPaymentIntent(effectivePi),
+          invoicePayment?.refundedAmount ?? 0,
+          extractRefundedAmountFromInvoice(effectiveInvoice),
+        );
         const status = applyRefundOrderStatus(baseStatus, amount, refundedAmount);
         const currency = normalizeCurrency(
-          asString(session.currency) ?? asString(paymentIntent?.currency) ?? "USD",
+          asString(session.currency) ??
+            asString(effectivePi?.currency) ??
+            asString(effectiveInvoice?.currency) ??
+            "USD",
           STRIPE_PROVIDER_NAME,
         );
+        const effectiveRequestId = requestId ?? invoicePayment?.requestId;
 
         return {
           provider: STRIPE_PROVIDER_NAME,
@@ -465,11 +840,14 @@ export function createStripeProvider(config: StripeProviderConfig): PaymentProvi
           refundedAmount,
           paidAt:
             baseStatus === "succeeded"
-              ? (extractPaidAtFromPaymentIntent(paymentIntent) ?? extractPaidAtFromInvoice(invoice))
+              ? (extractPaidAtFromPaymentIntent(effectivePi) ??
+                extractPaidAtFromInvoice(effectiveInvoice))
               : undefined,
-          customerId: stringOrId(session.customer),
-          subscriptionId: stringOrId(session.subscription),
+          customerId: stringOrId(session.customer) ?? stringOrId(effectiveInvoice?.customer),
+          subscriptionId:
+            stringOrId(session.subscription) ?? extractInvoiceSubscriptionId(effectiveInvoice),
           metadata,
+          ...(effectiveRequestId ? { requestId: effectiveRequestId } : {}),
           raw: session,
         };
       },
@@ -485,12 +863,17 @@ export function createStripeProvider(config: StripeProviderConfig): PaymentProvi
           });
         }
         const fallbackOrderId = trimString(input.orderId);
+        const idempotencyKey = resolveIdempotencyKey(
+          input.idempotencyKey,
+          `paykeel:closeOrder:${id}`,
+        );
 
         if (id.startsWith("pi_")) {
-          const data = await requestStripe({
+          const { data, requestId } = await requestStripe({
             method: "POST",
             path: `/v1/payment_intents/${encodeURIComponent(id)}/cancel`,
             operation: "write",
+            idempotencyKey,
           });
           const metadata = toStringRecord(data.metadata);
           return {
@@ -498,6 +881,7 @@ export function createStripeProvider(config: StripeProviderConfig): PaymentProvi
             orderId: fallbackOrderId ?? metadata.order_id ?? metadata.orderId,
             providerOrderId: asString(data.id) ?? id,
             closed: data.status === "canceled",
+            ...(requestId ? { requestId } : {}),
             raw: data,
           };
         }
@@ -510,10 +894,11 @@ export function createStripeProvider(config: StripeProviderConfig): PaymentProvi
           });
         }
 
-        const data = await requestStripe({
+        const { data, requestId } = await requestStripe({
           method: "POST",
           path: `/v1/checkout/sessions/${encodeURIComponent(id)}/expire`,
           operation: "write",
+          idempotencyKey,
         });
         const metadata = toStringRecord(data.metadata);
 
@@ -526,6 +911,7 @@ export function createStripeProvider(config: StripeProviderConfig): PaymentProvi
             asString(data.client_reference_id),
           providerOrderId: asString(data.id) ?? id,
           closed: data.status === "expired",
+          ...(requestId ? { requestId } : {}),
           raw: data,
         };
       },
@@ -544,41 +930,92 @@ export function createStripeProvider(config: StripeProviderConfig): PaymentProvi
             message: "refundId is required for idempotent Stripe refunds.",
           });
         }
-        let targetId = trimString(input.providerOrderId);
+        const originalTargetId = trimString(input.providerOrderId);
+        let targetId = originalTargetId;
         if (!targetId) {
           throw new PaymentError({
             code: "validation",
             provider: STRIPE_PROVIDER_NAME,
-            message: "providerOrderId (pi_..., ch_..., or cs_...) is required for Stripe refund().",
+            message:
+              "providerOrderId (pi_..., ch_..., cs_..., or in_...) is required for Stripe refund().",
           });
         }
 
         let resolvedOrderId = trimString(input.orderId);
         if (targetId.startsWith("cs_")) {
-          const session = await requestStripe({
+          const { data: session } = await requestStripe({
             method: "GET",
             path: `/v1/checkout/sessions/${encodeURIComponent(targetId)}`,
             operation: "read",
           });
           const resolvedPi = stringOrId(session.payment_intent);
-          if (!resolvedPi) {
+          if (resolvedPi) {
+            if (!resolvedOrderId) {
+              const sessionMeta = toStringRecord(session.metadata);
+              resolvedOrderId =
+                sessionMeta.order_id ??
+                sessionMeta.orderId ??
+                asString(session.client_reference_id);
+            }
+            targetId = resolvedPi;
+          } else if (session.invoice !== undefined && session.invoice !== null) {
+            const resolvedInvoice = await resolveInvoicePayment(session.invoice, {
+              resolvePaymentDetails: false,
+            });
+            if (!resolvedOrderId) {
+              const sessionMeta = toStringRecord(session.metadata);
+              const invoiceMeta = resolvedInvoice.invoice
+                ? toStringRecord(resolvedInvoice.invoice.metadata)
+                : {};
+              resolvedOrderId =
+                sessionMeta.order_id ??
+                sessionMeta.orderId ??
+                invoiceMeta.order_id ??
+                invoiceMeta.orderId ??
+                asString(session.client_reference_id);
+            }
+            if (resolvedInvoice.refs.paymentIntentId) {
+              targetId = resolvedInvoice.refs.paymentIntentId;
+            } else if (resolvedInvoice.refs.chargeId) {
+              targetId = resolvedInvoice.refs.chargeId;
+            } else {
+              throw new PaymentError({
+                code: "validation",
+                provider: STRIPE_PROVIDER_NAME,
+                message: `Checkout session "${originalTargetId}" does not have an associated settled payment_intent or charge to refund.`,
+              });
+            }
+          } else {
             throw new PaymentError({
               code: "validation",
               provider: STRIPE_PROVIDER_NAME,
-              message: `Checkout session "${targetId}" does not have an associated settled payment_intent to refund.`,
+              message: `Checkout session "${originalTargetId}" does not have an associated settled payment_intent or charge to refund.`,
             });
           }
-          if (!resolvedOrderId) {
-            const sessionMeta = toStringRecord(session.metadata);
-            resolvedOrderId =
-              sessionMeta.order_id ?? sessionMeta.orderId ?? asString(session.client_reference_id);
+        } else if (targetId.startsWith("in_")) {
+          const resolvedInvoice = await resolveInvoicePayment(targetId, {
+            resolvePaymentDetails: false,
+          });
+          if (!resolvedOrderId && resolvedInvoice.invoice) {
+            const invoiceMeta = toStringRecord(resolvedInvoice.invoice.metadata);
+            resolvedOrderId = invoiceMeta.order_id ?? invoiceMeta.orderId;
           }
-          targetId = resolvedPi;
+          if (resolvedInvoice.refs.paymentIntentId) {
+            targetId = resolvedInvoice.refs.paymentIntentId;
+          } else if (resolvedInvoice.refs.chargeId) {
+            targetId = resolvedInvoice.refs.chargeId;
+          } else {
+            throw new PaymentError({
+              code: "validation",
+              provider: STRIPE_PROVIDER_NAME,
+              message: `Invoice "${originalTargetId}" does not have an associated settled payment_intent or charge to refund.`,
+            });
+          }
         } else if (!targetId.startsWith("pi_") && !targetId.startsWith("ch_")) {
           throw new PaymentError({
             code: "validation",
             provider: STRIPE_PROVIDER_NAME,
-            message: `Invalid Stripe refund target "${targetId}". Expected pi_..., ch_..., or cs_... identifier.`,
+            message: `Invalid Stripe refund target "${targetId}". Expected pi_..., ch_..., cs_..., or in_... identifier.`,
           });
         }
 
@@ -599,12 +1036,16 @@ export function createStripeProvider(config: StripeProviderConfig): PaymentProvi
           params.payment_intent = targetId;
         }
 
-        const data = await requestStripe({
+        const idempotencyKey = resolveIdempotencyKey(
+          input.idempotencyKey,
+          `paykeel:refund:${refundId}`,
+        );
+        const { data, requestId } = await requestStripe({
           method: "POST",
           path: "/v1/refunds",
           operation: "write",
           params,
-          idempotencyKey: `paykeel:refund:${refundId}`,
+          idempotencyKey,
         });
 
         const providerRefundId = asString(data.id);
@@ -612,6 +1053,7 @@ export function createStripeProvider(config: StripeProviderConfig): PaymentProvi
           throw new PaymentError({
             code: "provider_error",
             provider: STRIPE_PROVIDER_NAME,
+            requestId,
             message: "Stripe refund response did not include an id.",
             raw: data,
           });
@@ -628,6 +1070,7 @@ export function createStripeProvider(config: StripeProviderConfig): PaymentProvi
             amount: asNumber(data.amount) ?? amount,
             currency: normalizeCurrency(asString(data.currency) ?? currency, STRIPE_PROVIDER_NAME),
           },
+          ...(requestId ? { requestId } : {}),
           raw: data,
         };
       },
@@ -643,7 +1086,7 @@ export function createStripeProvider(config: StripeProviderConfig): PaymentProvi
           });
         }
 
-        const data = await requestStripe({
+        const { data, requestId } = await requestStripe({
           method: "GET",
           path: `/v1/refunds/${encodeURIComponent(providerRefundId)}`,
           operation: "read",
@@ -665,6 +1108,7 @@ export function createStripeProvider(config: StripeProviderConfig): PaymentProvi
             amount: asNumber(data.amount) ?? 0,
             currency: normalizeCurrency(asString(data.currency) ?? "USD", STRIPE_PROVIDER_NAME),
           },
+          ...(requestId ? { requestId } : {}),
           raw: data,
         };
       },
@@ -679,7 +1123,7 @@ export function createStripeProvider(config: StripeProviderConfig): PaymentProvi
             message: "subscriptionId is required for Stripe getSubscription().",
           });
         }
-        const data = await requestStripe({
+        const { data, requestId } = await requestStripe({
           method: "GET",
           path: `/v1/subscriptions/${encodeURIComponent(subId)}`,
           operation: "read",
@@ -688,11 +1132,12 @@ export function createStripeProvider(config: StripeProviderConfig): PaymentProvi
           throw new PaymentError({
             code: "provider_error",
             provider: STRIPE_PROVIDER_NAME,
+            requestId,
             message: "Stripe getSubscription response did not include an id.",
             raw: data,
           });
         }
-        return normalizeStripeSubscription(data);
+        return normalizeStripeSubscription(data, requestId);
       },
 
       async cancelSubscription(input: CancelSubscriptionInput): Promise<Subscription> {
@@ -705,29 +1150,37 @@ export function createStripeProvider(config: StripeProviderConfig): PaymentProvi
             message: "subscriptionId is required for Stripe cancelSubscription().",
           });
         }
+        const cancelAtPeriodEnd = Boolean(input.cancelAtPeriodEnd);
+        const idempotencyKey = resolveIdempotencyKey(
+          input.idempotencyKey,
+          `paykeel:cancelSubscription:${subId}:${cancelAtPeriodEnd ? "period_end" : "immediate"}`,
+        );
 
-        const data = input.cancelAtPeriodEnd
+        const { data, requestId } = cancelAtPeriodEnd
           ? await requestStripe({
               method: "POST",
               path: `/v1/subscriptions/${encodeURIComponent(subId)}`,
               operation: "write",
               params: { cancel_at_period_end: true },
+              idempotencyKey,
             })
           : await requestStripe({
               method: "DELETE",
               path: `/v1/subscriptions/${encodeURIComponent(subId)}`,
               operation: "write",
+              idempotencyKey,
             });
 
         if (!asString(data.id)) {
           throw new PaymentError({
             code: "provider_error",
             provider: STRIPE_PROVIDER_NAME,
+            requestId,
             message: "Stripe cancelSubscription response did not include an id.",
             raw: data,
           });
         }
-        return normalizeStripeSubscription(data);
+        return normalizeStripeSubscription(data, requestId);
       },
 
       async createPortalSession(input: CreatePortalSessionInput): Promise<PortalSession> {
@@ -745,8 +1198,12 @@ export function createStripeProvider(config: StripeProviderConfig): PaymentProvi
             message: "customerId and returnUrl are required for Stripe createPortalSession().",
           });
         }
+        const idempotencyKey = resolveIdempotencyKey(
+          input.idempotencyKey,
+          `paykeel:portal:${customerId}:${fnv1aHex(returnUrl)}`,
+        );
 
-        const data = await requestStripe({
+        const { data, requestId } = await requestStripe({
           method: "POST",
           path: "/v1/billing_portal/sessions",
           operation: "write",
@@ -754,6 +1211,7 @@ export function createStripeProvider(config: StripeProviderConfig): PaymentProvi
             customer: customerId,
             return_url: returnUrl,
           },
+          idempotencyKey,
         });
 
         const url = asString(data.url);
@@ -761,6 +1219,7 @@ export function createStripeProvider(config: StripeProviderConfig): PaymentProvi
           throw new PaymentError({
             code: "provider_error",
             provider: STRIPE_PROVIDER_NAME,
+            requestId,
             message: "Stripe billing portal session response did not include a URL.",
             raw: data,
           });
@@ -769,6 +1228,7 @@ export function createStripeProvider(config: StripeProviderConfig): PaymentProvi
         return {
           provider: STRIPE_PROVIDER_NAME,
           url,
+          ...(requestId ? { requestId } : {}),
           raw: data,
         };
       },
