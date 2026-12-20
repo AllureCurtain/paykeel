@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -28,6 +28,30 @@ const workDir = mkdtempSync(join(tmpdir(), "paykeel-pkg-check-"));
 const failures = [];
 
 try {
+  // Keep the npm-facing umbrella README byte-identical to the repository root README.
+  try {
+    const rootReadme = readFileSync(join(rootDir, "README.md"), "utf8");
+    const packageReadme = readFileSync(join(rootDir, "packages", "paykeel", "README.md"), "utf8");
+    if (rootReadme !== packageReadme) {
+      failures.push({
+        pkg: "packages/paykeel/README.md",
+        detail:
+          "packages/paykeel/README.md is out of sync with root README.md. Copy README.md to packages/paykeel/README.md.",
+      });
+      console.error(
+        "  FAIL README.md sync (packages/paykeel/README.md differs from root README.md)",
+      );
+    } else {
+      console.log("  OK  README.md === packages/paykeel/README.md");
+    }
+  } catch (error) {
+    failures.push({
+      pkg: "packages/paykeel/README.md",
+      detail: `Unable to verify README sync: ${error instanceof Error ? error.message : String(error)}`,
+    });
+    console.error("  FAIL README.md sync");
+  }
+
   for (const dirName of PACKAGES) {
     const pkgDir = join(rootDir, "packages", dirName);
     const packDir = mkdtempSync(join(workDir, `${dirName}-`));

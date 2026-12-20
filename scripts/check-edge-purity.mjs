@@ -2,6 +2,7 @@ import { readdirSync, readFileSync, statSync } from "node:fs";
 import { builtinModules } from "node:module";
 import { join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
+import ts from "typescript";
 
 const rootDir = fileURLToPath(new URL("..", import.meta.url));
 const packagesDir = join(rootDir, "packages");
@@ -22,241 +23,14 @@ function isNodeBuiltinSpecifier(specifier) {
   return false;
 }
 
-const REGEX_PREV_KEYWORDS = new Set([
-  "return",
-  "throw",
-  "case",
-  "in",
-  "instanceof",
-  "typeof",
-  "void",
-  "delete",
-  "new",
-  "else",
-  "do",
-  "yield",
-  "await",
-  "of",
+const GLOBAL_HOST_OBJECTS = new Set(["globalThis", "self", "window", "global"]);
+
+const FORBIDDEN_IDENTIFIERS = new Map([
+  ["Buffer", "Node global Buffer usage"],
+  ["process", "Node global process usage"],
+  ["__dirname", "CommonJS __dirname global"],
+  ["__filename", "CommonJS __filename global"],
 ]);
-
-/**
- * Strips JavaScript/TypeScript line and block comments while keeping newlines intact
- * and leaving string literals, template literal text, and regex literals untouched.
- */
-function stripCommentsPreserveLines(source) {
-  const out = [];
-  const len = source.length;
-  let i = 0;
-  let canStartRegex = true;
-  const templateBraceDepth = [];
-
-  while (i < len) {
-    const ch = source[i];
-    const next = i + 1 < len ? source[i + 1] : "";
-
-    // Whitespace
-    if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n") {
-      out.push(ch);
-      i++;
-      continue;
-    }
-
-    // Line comment
-    if (ch === "/" && next === "/") {
-      out.push(" ", " ");
-      i += 2;
-      while (i < len && source[i] !== "\n") {
-        out.push(" ");
-        i++;
-      }
-      continue;
-    }
-
-    // Block comment
-    if (ch === "/" && next === "*") {
-      out.push(" ", " ");
-      i += 2;
-      while (i < len) {
-        if (source[i] === "*" && i + 1 < len && source[i + 1] === "/") {
-          out.push(" ", " ");
-          i += 2;
-          break;
-        }
-        out.push(source[i] === "\n" ? "\n" : " ");
-        i++;
-      }
-      continue;
-    }
-
-    // Single or double quoted string
-    if (ch === "'" || ch === '"') {
-      const quote = ch;
-      out.push(ch);
-      i++;
-      while (i < len) {
-        const c = source[i];
-        out.push(c);
-        i++;
-        if (c === "\\" && i < len) {
-          out.push(source[i]);
-          i++;
-        } else if (c === quote) {
-          break;
-        }
-      }
-      canStartRegex = false;
-      continue;
-    }
-
-    // Template literal
-    if (ch === "`") {
-      out.push(ch);
-      i++;
-      while (i < len) {
-        const c = source[i];
-        out.push(c);
-        i++;
-        if (c === "\\" && i < len) {
-          out.push(source[i]);
-          i++;
-        } else if (c === "`") {
-          canStartRegex = false;
-          break;
-        } else if (c === "$" && i < len && source[i] === "{") {
-          out.push("{");
-          i++;
-          templateBraceDepth.push(0);
-          canStartRegex = true;
-          break;
-        }
-      }
-      continue;
-    }
-
-    // Track braces inside template literal `${...}`
-    if (templateBraceDepth.length > 0) {
-      if (ch === "{") {
-        templateBraceDepth[templateBraceDepth.length - 1]++;
-        out.push(ch);
-        i++;
-        canStartRegex = true;
-        continue;
-      }
-      if (ch === "}") {
-        const depth = templateBraceDepth[templateBraceDepth.length - 1];
-        if (depth === 0) {
-          templateBraceDepth.pop();
-          out.push(ch);
-          i++;
-          // Resume template literal text
-          while (i < len) {
-            const c = source[i];
-            out.push(c);
-            i++;
-            if (c === "\\" && i < len) {
-              out.push(source[i]);
-              i++;
-            } else if (c === "`") {
-              canStartRegex = false;
-              break;
-            } else if (c === "$" && i < len && source[i] === "{") {
-              out.push("{");
-              i++;
-              templateBraceDepth.push(0);
-              canStartRegex = true;
-              break;
-            }
-          }
-          continue;
-        }
-        templateBraceDepth[templateBraceDepth.length - 1] = depth - 1;
-        out.push(ch);
-        i++;
-        canStartRegex = false;
-        continue;
-      }
-    }
-
-    // Regex literal
-    if (ch === "/" && canStartRegex) {
-      out.push(ch);
-      i++;
-      let inClass = false;
-      while (i < len) {
-        const c = source[i];
-        out.push(c);
-        i++;
-        if (c === "\\" && i < len) {
-          out.push(source[i]);
-          i++;
-        } else if (c === "[") {
-          inClass = true;
-        } else if (c === "]") {
-          inClass = false;
-        } else if (c === "/" && !inClass) {
-          while (i < len && /[a-z]/i.test(source[i])) {
-            out.push(source[i]);
-            i++;
-          }
-          break;
-        } else if (c === "\n") {
-          break;
-        }
-      }
-      canStartRegex = false;
-      continue;
-    }
-
-    // Identifier / keyword
-    if (/[A-Za-z_$]/.test(ch)) {
-      const start = i;
-      while (i < len && /[A-Za-z0-9_$]/.test(source[i])) {
-        i++;
-      }
-      const word = source.slice(start, i);
-      out.push(word);
-      canStartRegex = REGEX_PREV_KEYWORDS.has(word);
-      continue;
-    }
-
-    // Punctuation
-    out.push(ch);
-    i++;
-    canStartRegex = "([{:;,=!?&|+-*%^~<>".includes(ch);
-  }
-
-  return out.join("");
-}
-
-/**
- * Replaces string literal contents (outside import/export/require specifiers) only when checking
- * bare identifier globals like `Buffer` so legitimate error messages do not trigger false positives.
- */
-function maskStringLiterals(line) {
-  return line
-    .replace(/"(?:\\.|[^"\\])*"/g, '""')
-    .replace(/'(?:\\.|[^'\\])*'/g, "''")
-    .replace(/`(?:\\.|[^`\\])*`/g, "``");
-}
-
-const IMPORT_SPECIFIER_RE =
-  /(?:\b(?:import|export)\b[^"'`]*?\bfrom\s*|\bimport\s*\(\s*|\bimport\s+|\brequire\s*\(\s*)["']([^"']+)["']/g;
-
-const FORBIDDEN_GLOBALS = [
-  {
-    name: "Node global Buffer usage",
-    regex: /\bBuffer\b/,
-  },
-  {
-    name: "Node global process usage",
-    regex:
-      /\bprocess\.(?:env|cwd|nextTick|argv|exit|platform|versions|version|stdout|stderr|stdin|hrtime|pid|ppid|kill|binding|dlopen)\b/,
-  },
-  {
-    name: "CommonJS __dirname / __filename globals",
-    regex: /\b(?:__dirname|__filename)\b/,
-  },
-];
 
 function walkFiles(dir, out = []) {
   for (const entry of readdirSync(dir)) {
@@ -264,7 +38,7 @@ function walkFiles(dir, out = []) {
     const st = statSync(fullPath);
     if (st.isDirectory()) {
       walkFiles(fullPath, out);
-    } else if (/\.(ts|mts|js|mjs|cjs)$/.test(entry) && !/\.d\.(ts|mts|cts)$/.test(entry)) {
+    } else if (/\.(ts|tsx|mts|cts|js|mjs|cjs)$/.test(entry) && !/\.d\.(ts|mts|cts)$/.test(entry)) {
       out.push(fullPath);
     }
   }
@@ -274,61 +48,126 @@ function walkFiles(dir, out = []) {
 const violations = [];
 let scannedCount = 0;
 
-function lineNumberAt(text, offset) {
-  let line = 1;
-  for (let i = 0; i < offset; i++) {
-    if (text.charCodeAt(i) === 10) line++;
+function addViolation(file, sourceFile, node, rule) {
+  const { line } = sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile));
+  const rawLines = sourceFile.text.split(/\r?\n/);
+  violations.push({
+    file: relative(rootDir, file),
+    line: line + 1,
+    rule,
+    snippet: (rawLines[line] ?? "").trim().slice(0, 120),
+  });
+}
+
+function getStringLiteralValue(node) {
+  if (node && (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node))) {
+    return node.text;
   }
-  return line;
+  return undefined;
+}
+
+/**
+ * Returns true when an identifier node is a property key or declaration name rather than a
+ * reference to a global runtime binding. `globalThis.Buffer` / `globalThis.process` are NOT
+ * skipped because they explicitly access the host global object.
+ */
+function isPropertyOrDeclarationName(node) {
+  const parent = node.parent;
+  if (!parent) return false;
+
+  if (ts.isPropertyAccessExpression(parent) && parent.name === node) {
+    const target = parent.expression;
+    if (ts.isIdentifier(target) && GLOBAL_HOST_OBJECTS.has(target.text)) {
+      return false;
+    }
+    return true;
+  }
+  if (ts.isQualifiedName(parent) && parent.right === node) return true;
+  if (ts.isPropertyAssignment(parent) && parent.name === node) return true;
+  if (ts.isPropertySignature(parent) && parent.name === node) return true;
+  if (ts.isMethodSignature(parent) && parent.name === node) return true;
+  if (ts.isMethodDeclaration(parent) && parent.name === node) return true;
+  if (ts.isPropertyDeclaration(parent) && parent.name === node) return true;
+  if (ts.isGetAccessorDeclaration(parent) && parent.name === node) return true;
+  if (ts.isSetAccessorDeclaration(parent) && parent.name === node) return true;
+  if (ts.isEnumMember(parent) && parent.name === node) return true;
+  if (ts.isImportSpecifier(parent) && parent.propertyName === node) return true;
+  if (ts.isExportSpecifier(parent) && (parent.propertyName === node || parent.name === node)) {
+    return true;
+  }
+  if (ts.isBindingElement(parent) && (parent.propertyName === node || parent.name === node)) {
+    return true;
+  }
+  if (ts.isVariableDeclaration(parent) && parent.name === node) return true;
+  if (ts.isParameter(parent) && parent.name === node) return true;
+  if (ts.isFunctionDeclaration(parent) && parent.name === node) return true;
+  if (ts.isFunctionExpression(parent) && parent.name === node) return true;
+  if (ts.isClassDeclaration(parent) && parent.name === node) return true;
+  if (ts.isClassExpression(parent) && parent.name === node) return true;
+  if (ts.isInterfaceDeclaration(parent) && parent.name === node) return true;
+  if (ts.isTypeAliasDeclaration(parent) && parent.name === node) return true;
+  if (ts.isEnumDeclaration(parent) && parent.name === node) return true;
+  if (ts.isLabeledStatement(parent) && parent.label === node) return true;
+  if (ts.isBreakOrContinueStatement(parent) && parent.label === node) return true;
+  if (ts.isImportClause(parent) && parent.name === node) return true;
+  if (ts.isNamespaceImport(parent) && parent.name === node) return true;
+  if (ts.isImportEqualsDeclaration(parent) && parent.name === node) return true;
+  return false;
 }
 
 function scanFile(file, options = {}) {
   scannedCount++;
-  const rawContent = readFileSync(file, "utf8");
-  const stripped = stripCommentsPreserveLines(rawContent);
-  const rawLines = rawContent.split(/\r?\n/);
-  const lines = stripped.split(/\r?\n/);
+  const source = readFileSync(file, "utf8");
+  const sourceFile = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true);
 
-  // Scan full comment-stripped text so multi-line `import {\n  ...\n} from "node:..."`
-  // declarations are always caught.
-  IMPORT_SPECIFIER_RE.lastIndex = 0;
-  for (
-    let match = IMPORT_SPECIFIER_RE.exec(stripped);
-    match !== null;
-    match = IMPORT_SPECIFIER_RE.exec(stripped)
-  ) {
-    const specifier = match[1];
-    const lineNum = lineNumberAt(stripped, match.index);
+  function checkSpecifier(node, specifier, kind) {
     if (isNodeBuiltinSpecifier(specifier)) {
-      violations.push({
-        file: relative(rootDir, file),
-        line: lineNum,
-        rule: `forbidden Node builtin import/require ("${specifier}")`,
-        snippet: (rawLines[lineNum - 1] ?? "").trim().slice(0, 120),
-      });
-    } else if (options.forbidInternalImport && specifier === "@paykeel/core/internal") {
-      violations.push({
-        file: relative(rootDir, file),
-        line: lineNum,
-        rule: 'forbidden application import of internal subpath ("@paykeel/core/internal")',
-        snippet: (rawLines[lineNum - 1] ?? "").trim().slice(0, 120),
-      });
+      addViolation(file, sourceFile, node, `forbidden Node builtin ${kind} ("${specifier}")`);
+    } else if (
+      options.forbidInternalImport &&
+      (specifier === "@paykeel/core/internal" || specifier.startsWith("@paykeel/core/internal/"))
+    ) {
+      addViolation(
+        file,
+        sourceFile,
+        node,
+        'forbidden application import of internal subpath ("@paykeel/core/internal")',
+      );
     }
   }
 
-  lines.forEach((line, index) => {
-    const codeOnly = maskStringLiterals(line);
-    for (const rule of FORBIDDEN_GLOBALS) {
-      if (rule.regex.test(codeOnly)) {
-        violations.push({
-          file: relative(rootDir, file),
-          line: index + 1,
-          rule: rule.name,
-          snippet: rawLines[index].trim().slice(0, 120),
-        });
+  function visit(node) {
+    if (ts.isImportDeclaration(node)) {
+      const specifier = getStringLiteralValue(node.moduleSpecifier);
+      if (specifier !== undefined) checkSpecifier(node, specifier, "import");
+    } else if (ts.isExportDeclaration(node) && node.moduleSpecifier) {
+      const specifier = getStringLiteralValue(node.moduleSpecifier);
+      if (specifier !== undefined) checkSpecifier(node, specifier, "export");
+    } else if (ts.isImportEqualsDeclaration(node)) {
+      const ref = node.moduleReference;
+      if (ts.isExternalModuleReference(ref)) {
+        const specifier = getStringLiteralValue(ref.expression);
+        if (specifier !== undefined) checkSpecifier(node, specifier, "import require");
+      }
+    } else if (ts.isCallExpression(node)) {
+      const isRequire = ts.isIdentifier(node.expression) && node.expression.text === "require";
+      const isDynamicImport = node.expression.kind === ts.SyntaxKind.ImportKeyword;
+      if (isRequire || isDynamicImport) {
+        const specifier = getStringLiteralValue(node.arguments[0]);
+        if (specifier !== undefined) {
+          checkSpecifier(node, specifier, isRequire ? "require" : "dynamic import");
+        }
+      }
+    } else if (ts.isIdentifier(node)) {
+      const rule = FORBIDDEN_IDENTIFIERS.get(node.text);
+      if (rule && !isPropertyOrDeclarationName(node)) {
+        addViolation(file, sourceFile, node, rule);
       }
     }
-  });
+    ts.forEachChild(node, visit);
+  }
+
+  visit(sourceFile);
 }
 
 for (const pkgName of readdirSync(packagesDir)) {
@@ -394,5 +233,5 @@ if (violations.length > 0) {
 }
 
 console.log(
-  `Edge purity check passed (${scannedCount} source/dist/example files scanned, zero Node-only APIs, zero external runtime dependencies).`,
+  `Edge purity check passed (${scannedCount} source/dist/example files scanned via TypeScript AST, zero Node-only APIs, zero external runtime dependencies).`,
 );

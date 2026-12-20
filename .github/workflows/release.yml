@@ -1,5 +1,26 @@
 name: Release
 
+# npm publishing supports two authentication modes:
+#
+# 1. Token mode (needed only for the very first 0.1.0 publish, because npm OIDC Trusted
+#    Publishing cannot create a brand-new package namespace yet):
+#      - Publish the package names / @paykeel org once, then configure a granular access
+#        token with read/write publish access as the NPM_TOKEN secret.
+#      - Publish or create the 8 package names on npm (temporarily using NPM_TOKEN).
+#
+# 2. npm OIDC Trusted Publishing (recommended long-term, no long-lived secret):
+#      - On npmjs.com, open each of the 8 packages -> Settings -> Trusted Publisher ->
+#        GitHub Actions and add:
+#            Repository: AllureCurtain/paykeel
+#            Workflow:   release.yml
+#      - In this repository, add a variable named NPM_TRUSTED_PUBLISHING with value `true`
+#        (Settings -> Secrets and variables -> Actions -> Variables) and delete the
+#        NPM_TOKEN secret. The workflow then exchanges the GitHub OIDC token for a
+#        short-lived npm publish token and publishes with provenance enabled.
+#
+# Without NPM_TOKEN and without NPM_TRUSTED_PUBLISHING=true, the workflow only maintains
+# the Changesets release pull request and skips publishing.
+
 on:
   push:
     branches: [main]
@@ -35,16 +56,27 @@ jobs:
         id: npm_auth
         env:
           NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+          NPM_TRUSTED_PUBLISHING: ${{ vars.NPM_TRUSTED_PUBLISHING }}
         run: |
           if [ -n "$NPM_TOKEN" ]; then
-            echo "enabled=true" >> "$GITHUB_OUTPUT"
+            echo "mode=token" >> "$GITHUB_OUTPUT"
+          elif [ "$NPM_TRUSTED_PUBLISHING" = "true" ]; then
+            echo "mode=oidc" >> "$GITHUB_OUTPUT"
           else
-            echo "enabled=false" >> "$GITHUB_OUTPUT"
-            echo "NPM_TOKEN secret is not configured; skipping npm publish (set NPM_TOKEN and re-run Release to publish)."
+            echo "mode=disabled" >> "$GITHUB_OUTPUT"
+            echo "No npm publish credentials configured; skipping npm publish. Configure NPM_TOKEN (first publish) or bind npm OIDC Trusted Publishing and set the NPM_TRUSTED_PUBLISHING repository variable."
           fi
 
-      - name: Create Release Pull Request or Publish to npm
-        if: steps.npm_auth.outputs.enabled == 'true'
+      - name: Prepare npm CLI for OIDC Trusted Publishing
+        if: steps.npm_auth.outputs.mode == 'oidc'
+        run: |
+          # npm OIDC Trusted Publishing requires npm CLI >= 11.5.1.
+          npm install --global npm@latest
+          printf 'registry=https://registry.npmjs.org/\n' > "${RUNNER_TEMP}/npmrc-oidc"
+          echo "NPM_CONFIG_USERCONFIG=${RUNNER_TEMP}/npmrc-oidc" >> "$GITHUB_ENV"
+
+      - name: Create Release Pull Request or Publish with NPM_TOKEN
+        if: steps.npm_auth.outputs.mode == 'token'
         uses: changesets/action@v1
         with:
           version: pnpm run version-packages
@@ -55,8 +87,18 @@ jobs:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
           NPM_CONFIG_PROVENANCE: "true"
 
-      - name: Create Release Pull Request (publish skipped without NPM_TOKEN)
-        if: steps.npm_auth.outputs.enabled != 'true'
+      - name: Create Release Pull Request or Publish via npm OIDC Trusted Publishing
+        if: steps.npm_auth.outputs.mode == 'oidc'
+        uses: changesets/action@v1
+        with:
+          version: pnpm run version-packages
+          publish: pnpm run release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NPM_CONFIG_PROVENANCE: "true"
+
+      - name: Create Release Pull Request (publish skipped without npm credentials)
+        if: steps.npm_auth.outputs.mode == 'disabled'
         uses: changesets/action@v1
         with:
           version: pnpm run version-packages

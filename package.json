@@ -17,6 +17,7 @@
     "format": "biome format --write .",
     "check:edge": "node scripts/check-edge-purity.mjs",
     "check:packages": "node scripts/check-packages.mjs",
+    "check:ts5": "node scripts/check-ts5-consumer.mjs",
     "check:example": "pnpm --filter @paykeel/example-cloudflare-worker exec wrangler deploy --dry-run --outdir .wrangler/dry-run",
     "test": "vitest run",
     "test:coverage": "vitest run --coverage",
