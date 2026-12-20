@@ -37,13 +37,13 @@ jobs:
       pull-requests: write
       id-token: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@v6
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: "22"
           cache: pnpm
@@ -77,7 +77,7 @@ jobs:
 
       - name: Create Release Pull Request or Publish with NPM_TOKEN
         if: steps.npm_auth.outputs.mode == 'token'
-        uses: changesets/action@v1
+        uses: changesets/action@v2
         with:
           version: pnpm run version-packages
           publish: pnpm run release
@@ -89,7 +89,7 @@ jobs:
 
       - name: Create Release Pull Request or Publish via npm OIDC Trusted Publishing
         if: steps.npm_auth.outputs.mode == 'oidc'
-        uses: changesets/action@v1
+        uses: changesets/action@v2
         with:
           version: pnpm run version-packages
           publish: pnpm run release
@@ -99,7 +99,7 @@ jobs:
 
       - name: Create Release Pull Request (publish skipped without npm credentials)
         if: steps.npm_auth.outputs.mode == 'disabled'
-        uses: changesets/action@v1
+        uses: changesets/action@v2
         with:
           version: pnpm run version-packages
         env:
