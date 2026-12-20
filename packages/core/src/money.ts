@@ -11,6 +11,62 @@ export interface Money {
 
 const ISO_CURRENCY_RE = /^[A-Z]{3}$/;
 
+/**
+ * ISO 4217 currencies whose minor unit exponent differs from the common 2-decimal default.
+ *
+ * - 0-decimal: `BIF CLP DJF GNF ISK JPY KMF KRW PYG RWF UGX UYI VND VUV XAF XOF XPF`
+ * - 3-decimal: `BHD IQD JOD KWD LYD OMR TND`
+ * - 4-decimal: `CLF UYW`
+ *
+ * Examples:
+ * - `USD`/`CNY`/`EUR` (exponent 2): `100` minor units = `$1.00` / `¥1.00` / `€1.00`.
+ * - `JPY`/`KRW`/`VND` (exponent 0): `100` minor units = `¥100` / `₩100` / `₫100` (NOT 1.00).
+ * - `KWD`/`BHD`/`OMR` (exponent 3): `1000` minor units = `1.000 KWD` / `0.100 BHD` / `0.100 OMR`.
+ *
+ * Paykeel always expects integer minor units exactly as defined by ISO 4217 / Stripe; use
+ * {@link getCurrencyExponent} when converting human-readable prices.
+ */
+export const CURRENCY_EXPONENTS: Readonly<Record<string, number>> = Object.freeze({
+  // 0-decimal
+  BIF: 0,
+  CLP: 0,
+  DJF: 0,
+  GNF: 0,
+  ISK: 0,
+  JPY: 0,
+  KMF: 0,
+  KRW: 0,
+  PYG: 0,
+  RWF: 0,
+  UGX: 0,
+  UYI: 0,
+  VND: 0,
+  VUV: 0,
+  XAF: 0,
+  XOF: 0,
+  XPF: 0,
+  // 3-decimal
+  BHD: 3,
+  IQD: 3,
+  JOD: 3,
+  KWD: 3,
+  LYD: 3,
+  OMR: 3,
+  TND: 3,
+  // 4-decimal (Stripe "special" minor units)
+  CLF: 4,
+  UYW: 4,
+});
+
+/**
+ * Returns the number of decimal digits in one major unit of `currency` (e.g. `2` for USD/CNY,
+ * `0` for JPY/KRW/VND, `3` for KWD/BHD/OMR).
+ */
+export function getCurrencyExponent(currency: string, provider?: string): number {
+  const normalized = normalizeCurrency(currency, provider);
+  return CURRENCY_EXPONENTS[normalized] ?? 2;
+}
+
 export function normalizeCurrency(currency: string, provider?: string): string {
   if (typeof currency !== "string") {
     throw new PaymentError({

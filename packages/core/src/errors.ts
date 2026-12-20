@@ -26,6 +26,11 @@ export interface PaymentErrorInit {
   statusCode?: number;
   providerCode?: string;
   /**
+   * Upstream request/trace identifier exposed by the provider (e.g. `Stripe-Request-Id`,
+   * `Wechatpay-Request-Id`, `Alipay-Trace-Id`). Include this when contacting provider support.
+   */
+  requestId?: string;
+  /**
    * True when a mutating operation (createCheckout, refund, closeOrder, cancelSubscription)
    * failed due to a network timeout or transport drop where upstream execution state is unknown.
    * Callers MUST reconcile via `getOrder` / `getSubscription` before retrying.
@@ -35,12 +40,28 @@ export interface PaymentErrorInit {
   cause?: unknown;
 }
 
+export interface SerializedPaymentError {
+  name: "PaymentError";
+  code: PaymentErrorCode;
+  message: string;
+  provider?: string;
+  statusCode?: number;
+  providerCode?: string;
+  requestId?: string;
+  isWriteUnknown: boolean;
+}
+
 export class PaymentError extends Error {
   readonly code: PaymentErrorCode;
   readonly provider?: string;
   readonly statusCode?: number;
   readonly providerCode?: string;
+  readonly requestId?: string;
   readonly isWriteUnknown: boolean;
+  /**
+   * Raw upstream payload or response metadata for debugging. Intentionally excluded from
+   * `toJSON()` so logging `JSON.stringify(err)` cannot leak sensitive provider bodies.
+   */
   readonly raw?: unknown;
 
   constructor(init: PaymentErrorInit) {
@@ -50,6 +71,7 @@ export class PaymentError extends Error {
     this.provider = init.provider;
     this.statusCode = init.statusCode;
     this.providerCode = init.providerCode;
+    this.requestId = init.requestId;
     this.isWriteUnknown = Boolean(init.isWriteUnknown);
     this.raw = init.raw;
     Object.defineProperty(this, PAYMENT_ERROR_BRAND, {
@@ -59,6 +81,23 @@ export class PaymentError extends Error {
       writable: false,
     });
     Object.setPrototypeOf(this, new.target.prototype);
+  }
+
+  /**
+   * Log-safe JSON representation. `raw` is deliberately omitted; read `err.raw` explicitly when
+   * debugging. Undefined optional fields are preserved so serializers can drop them cleanly.
+   */
+  toJSON(): SerializedPaymentError {
+    return {
+      name: "PaymentError",
+      code: this.code,
+      message: this.message,
+      provider: this.provider,
+      statusCode: this.statusCode,
+      providerCode: this.providerCode,
+      requestId: this.requestId,
+      isWriteUnknown: this.isWriteUnknown,
+    };
   }
 }
 

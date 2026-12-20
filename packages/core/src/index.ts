@@ -13,13 +13,16 @@ export {
   PaymentError,
   type PaymentErrorCode,
   type PaymentErrorInit,
+  type SerializedPaymentError,
 } from "./errors.js";
 
 export {
+  DEFAULT_MAX_RESPONSE_BYTES,
   type EdgeFetchOptions,
   type EdgeRawResponse,
   edgeFetch,
   edgeFetchRaw,
+  extractRequestId,
   type FetchLike,
   type HttpOperationKind,
   mapHttpStatusToErrorCode,
@@ -28,12 +31,15 @@ export {
 export {
   type AssertAmountOptions,
   assertMinorUnitAmount,
+  CURRENCY_EXPONENTS,
+  getCurrencyExponent,
   type Money,
   normalizeCurrency,
   normalizeMoney,
 } from "./money.js";
 
 export type {
+  AlipayCheckoutOptions,
   BillingInterval,
   CancelSubscriptionInput,
   CheckoutSession,
@@ -41,6 +47,7 @@ export type {
   CloseOrderResult,
   CreateCheckoutInput,
   CreatePortalSessionInput,
+  CreemCheckoutOptions,
   GetOrderInput,
   GetRefundInput,
   GetSubscriptionInput,
@@ -50,14 +57,18 @@ export type {
   PaymentOrder,
   PaymentProvider,
   PortalSession,
+  ProviderOptions,
   RawWebhookInput,
   RefundInput,
   RefundResult,
   RefundStatus,
+  StripeCheckoutOptions,
   Subscription,
   SubscriptionStatus,
   WebhookEventType,
   WebhookInput,
+  WechatCheckoutOptions,
+  WechatH5Info,
 } from "./types.js";
 
 export {

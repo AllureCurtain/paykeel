@@ -1,6 +1,8 @@
 import { PaymentError } from "../errors.js";
 import type { BillingInterval, PaymentIntentType } from "../types.js";
 
+const textEncoder = new TextEncoder();
+
 export type JsonRecord = Record<string, unknown>;
 
 const CST_OFFSET_MS = 8 * 60 * 60 * 1000;
@@ -286,6 +288,123 @@ export function validateBillingInterval(
     provider,
     message: `Invalid billing interval "${String(interval)}". Expected "day", "week", "month", or "year".`,
   });
+}
+
+/**
+ * Validates optional `CreateCheckoutInput.quantity` (positive safe integer, defaults to `1`).
+ */
+export function validateQuantity(quantity: unknown, provider: string): number {
+  if (quantity === undefined) {
+    return 1;
+  }
+  if (typeof quantity !== "number" || !Number.isSafeInteger(quantity) || quantity <= 0) {
+    throw new PaymentError({
+      code: "validation",
+      provider,
+      message: "quantity must be a positive safe integer.",
+    });
+  }
+  return quantity;
+}
+
+const PROVIDER_OPTION_KEYS = ["stripe", "creem", "alipay", "wechat"] as const;
+export type ProviderOptionKey = (typeof PROVIDER_OPTION_KEYS)[number];
+
+/**
+ * Validates `CreateCheckoutInput.providerOptions` at runtime and returns the entry for the
+ * current provider. Unknown top-level keys and options targeting a different provider are
+ * rejected instead of being silently ignored.
+ */
+export function getProviderOptionsEntry(
+  providerOptions: unknown,
+  providerKey: ProviderOptionKey,
+  provider: string,
+): JsonRecord | undefined {
+  if (providerOptions === undefined) {
+    return undefined;
+  }
+  if (!isRecord(providerOptions)) {
+    throw new PaymentError({
+      code: "validation",
+      provider,
+      message: "providerOptions must be a plain object keyed by provider name.",
+    });
+  }
+  for (const key of Object.keys(providerOptions)) {
+    if (!(PROVIDER_OPTION_KEYS as readonly string[]).includes(key)) {
+      throw new PaymentError({
+        code: "validation",
+        provider,
+        message: `Unknown providerOptions key "${key}". Expected one of: ${PROVIDER_OPTION_KEYS.join(", ")}.`,
+      });
+    }
+    if (key !== providerKey && providerOptions[key] !== undefined) {
+      throw new PaymentError({
+        code: "validation",
+        provider,
+        message: `providerOptions.${key} is not supported by provider "${provider}".`,
+      });
+    }
+  }
+  const entry = providerOptions[providerKey];
+  if (entry === undefined) {
+    return undefined;
+  }
+  if (!isRecord(entry)) {
+    throw new PaymentError({
+      code: "validation",
+      provider,
+      message: `providerOptions.${providerKey} must be a plain object.`,
+    });
+  }
+  return entry;
+}
+
+/**
+ * Rejects unknown option keys within a provider-specific `providerOptions` entry.
+ */
+export function assertAllowedProviderOptionKeys(
+  entry: JsonRecord,
+  allowedKeys: readonly string[],
+  providerKey: ProviderOptionKey,
+  provider: string,
+): void {
+  for (const key of Object.keys(entry)) {
+    if (!allowedKeys.includes(key)) {
+      throw new PaymentError({
+        code: "validation",
+        provider,
+        message: `Unsupported option "${key}" in providerOptions.${providerKey}. Expected one of: ${allowedKeys.join(", ") || "(none)"}.`,
+      });
+    }
+  }
+}
+
+/**
+ * Validates an optional caller-supplied idempotency key (non-empty, max 255 UTF-8 bytes).
+ */
+export function validateIdempotencyKey(
+  idempotencyKey: unknown,
+  provider: string,
+): string | undefined {
+  if (idempotencyKey === undefined) {
+    return undefined;
+  }
+  if (typeof idempotencyKey !== "string" || idempotencyKey.trim().length === 0) {
+    throw new PaymentError({
+      code: "validation",
+      provider,
+      message: "idempotencyKey must be a non-empty string.",
+    });
+  }
+  if (textEncoder.encode(idempotencyKey).length > 255) {
+    throw new PaymentError({
+      code: "validation",
+      provider,
+      message: "idempotencyKey must not exceed 255 UTF-8 bytes (Stripe Idempotency-Key limit).",
+    });
+  }
+  return idempotencyKey;
 }
 
 /**

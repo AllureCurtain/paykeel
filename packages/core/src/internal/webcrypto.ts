@@ -10,10 +10,10 @@ const RSA_ALGORITHM_IDENTIFIER = new Uint8Array([
 
 const PKCS8_VERSION_ZERO = new Uint8Array([0x02, 0x01, 0x00]);
 
-const MAX_CRYPTO_KEY_CACHE_SIZE = 64;
-const cryptoKeyCache = new Map<string, CryptoKey>();
+const MAX_CRYPTO_KEY_CACHE_SIZE = 256;
+const cryptoKeyCache = new Map<string, Promise<CryptoKey>>();
 
-function getCachedCryptoKey(cacheKey: string): CryptoKey | undefined {
+function getCachedCryptoKey(cacheKey: string): Promise<CryptoKey> | undefined {
   const cached = cryptoKeyCache.get(cacheKey);
   if (cached) {
     // Refresh insertion order for lightweight LRU eviction
@@ -23,14 +23,32 @@ function getCachedCryptoKey(cacheKey: string): CryptoKey | undefined {
   return cached;
 }
 
-function setCachedCryptoKey(cacheKey: string, key: CryptoKey): void {
+function setCachedCryptoKey(cacheKey: string, keyPromise: Promise<CryptoKey>): void {
   if (cryptoKeyCache.size >= MAX_CRYPTO_KEY_CACHE_SIZE) {
     const oldestKey = cryptoKeyCache.keys().next().value;
     if (oldestKey !== undefined) {
       cryptoKeyCache.delete(oldestKey);
     }
   }
-  cryptoKeyCache.set(cacheKey, key);
+  cryptoKeyCache.set(cacheKey, keyPromise);
+}
+
+async function importWithGlobalCache(
+  cacheKey: string,
+  loader: () => Promise<CryptoKey>,
+): Promise<CryptoKey> {
+  const cached = getCachedCryptoKey(cacheKey);
+  if (cached) return cached;
+  const promise = loader();
+  setCachedCryptoKey(cacheKey, promise);
+  try {
+    return await promise;
+  } catch (error) {
+    if (cryptoKeyCache.get(cacheKey) === promise) {
+      cryptoKeyCache.delete(cacheKey);
+    }
+    throw error;
+  }
 }
 
 /** Clears the internal WebCrypto `CryptoKey` cache (intended for tests). */
@@ -70,15 +88,12 @@ export function concatBytes(...chunks: Uint8Array[]): Uint8Array {
 }
 
 export function bytesToBase64(bytes: Uint8Array): string {
-  let binary = "";
+  const parts: string[] = [];
   const chunkSize = 0x8000;
   for (let i = 0; i < bytes.length; i += chunkSize) {
-    const chunk = bytes.subarray(i, i + chunkSize);
-    for (let j = 0; j < chunk.length; j++) {
-      binary += String.fromCharCode(chunk[j]!);
-    }
+    parts.push(String.fromCharCode(...bytes.subarray(i, i + chunkSize)));
   }
-  return btoa(binary);
+  return btoa(parts.join(""));
 }
 
 export function base64ToBytes(base64: string, provider?: string): Uint8Array {
@@ -153,6 +168,14 @@ export function timingSafeEqual(a: Uint8Array | string, b: Uint8Array | string):
 }
 
 function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
+  if (
+    bytes.byteOffset === 0 &&
+    bytes.byteLength === bytes.buffer.byteLength &&
+    bytes.buffer instanceof ArrayBuffer
+  ) {
+    // Full-buffer view: WebCrypto reads the ArrayBuffer without mutating it, so zero-copy is safe.
+    return bytes.buffer;
+  }
   const copy = new Uint8Array(bytes.byteLength);
   copy.set(bytes);
   return copy.buffer;
@@ -216,8 +239,24 @@ function readDerElement(
         message: "Invalid ASN.1 DER length encoding.",
       });
     }
+    // Canonical DER (ITU-T X.690 10.1): long form must be minimal — no leading 0x00 octet and
+    // never used for lengths that fit in the short form (< 128).
+    if (der[contentStart] === 0x00) {
+      throw new PaymentError({
+        code: "validation",
+        provider,
+        message: "Non-canonical ASN.1 DER length encoding: leading zero octet.",
+      });
+    }
     for (let i = 0; i < numLenOctets; i++) {
       length = length * 256 + der[contentStart + i]!;
+    }
+    if (length < 0x80) {
+      throw new PaymentError({
+        code: "validation",
+        provider,
+        message: "Non-canonical ASN.1 DER length encoding: long form used for short length.",
+      });
     }
     contentStart += numLenOctets;
   }
@@ -270,11 +309,11 @@ function skipOuterDerSequenceHeader(der: Uint8Array, provider?: string): number 
  */
 export function extractSpkiFromX509Certificate(certDer: Uint8Array, provider?: string): Uint8Array {
   const certSeq = readDerElement(certDer, 0, certDer.length, provider);
-  if (certSeq.tag !== 0x30) {
+  if (certSeq.tag !== 0x30 || certSeq.start !== 0 || certSeq.end !== certDer.length) {
     throw new PaymentError({
       code: "validation",
       provider,
-      message: "Invalid X.509 certificate DER: missing outer SEQUENCE.",
+      message: "Invalid X.509 certificate DER: missing outer SEQUENCE or trailing bytes.",
     });
   }
 
@@ -341,6 +380,27 @@ export function wrapPkcs1PublicKeyToSpki(pkcs1PubDer: Uint8Array): Uint8Array {
   return encodeDerTlv(0x30, concatBytes(RSA_ALGORITHM_IDENTIFIER, bitString));
 }
 
+// DER content octets of OID 1.2.840.113549.1.1.1 (rsaEncryption)
+const RSA_ENCRYPTION_OID_CONTENT = new Uint8Array([
+  0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01,
+]);
+
+function isCanonicalRsaSpkiDer(der: Uint8Array, provider?: string): boolean {
+  const outer = readDerElement(der, 0, der.length, provider);
+  if (outer.tag !== 0x30 || outer.end !== der.length) return false;
+  const algorithm = readDerElement(der, outer.contentStart, outer.end, provider);
+  if (algorithm.tag !== 0x30) return false;
+  const oid = readDerElement(der, algorithm.contentStart, algorithm.end, provider);
+  if (oid.tag !== 0x06 || oid.end - oid.contentStart !== RSA_ENCRYPTION_OID_CONTENT.length) {
+    return false;
+  }
+  for (let i = 0; i < RSA_ENCRYPTION_OID_CONTENT.length; i++) {
+    if (der[oid.contentStart + i] !== RSA_ENCRYPTION_OID_CONTENT[i]) return false;
+  }
+  const bitString = readDerElement(der, algorithm.end, outer.end, provider);
+  return bitString.tag === 0x03 && bitString.end === outer.end;
+}
+
 function decodePemOrRawBase64(
   pemOrBase64: string,
   provider?: string,
@@ -348,6 +408,16 @@ function decodePemOrRawBase64(
   // Normalize literal "\n" / "\r\n" escapes commonly produced by single-line env var editors
   // (Cloudflare Workers Secrets, Vercel, .dev.vars). Backslash is never valid in Base64.
   const trimmed = pemOrBase64.replace(/\\r\\n|\\n/g, "\n").trim();
+  const beginCount = (trimmed.match(/-----BEGIN /g) ?? []).length;
+  const endCount = (trimmed.match(/-----END /g) ?? []).length;
+  if (beginCount > 1 || endCount > 1) {
+    throw new PaymentError({
+      code: "validation",
+      provider,
+      message:
+        "Multiple PEM blocks detected. Provide only a single leaf/platform certificate or key, not a certificate chain.",
+    });
+  }
   // Tolerate optional OpenSSL bag attributes or comments outside the PEM block,
   // while strictly requiring matching BEGIN and END labels.
   const match = /-----BEGIN ([A-Z0-9 ]+)-----([\s\S]+?)-----END \1-----/.exec(trimmed);
@@ -436,7 +506,9 @@ function normalizeToSpkiDer(pemOrBase64: string, provider?: string): Uint8Array 
   }
 
   // Bare Base64 public key: SPKI starts with SEQUENCE -> SEQUENCE (0x30 AlgorithmIdentifier),
-  // whereas PKCS#1 RSAPublicKey starts with SEQUENCE -> INTEGER (0x02 modulus).
+  // PKCS#1 RSAPublicKey starts with SEQUENCE -> INTEGER (0x02 modulus), and a bare Base64
+  // X.509 certificate also starts with SEQUENCE -> SEQUENCE (tbsCertificate), so disambiguate
+  // the two nested structures by inspecting their first inner element.
   const bodyOffset = skipOuterDerSequenceHeader(der, provider);
   if (bodyOffset >= der.length) {
     throw new PaymentError({
@@ -446,11 +518,26 @@ function normalizeToSpkiDer(pemOrBase64: string, provider?: string): Uint8Array 
     });
   }
   const nextTag = der[bodyOffset];
-  if (nextTag === 0x30) {
-    return der;
-  }
   if (nextTag === 0x02) {
     return wrapPkcs1PublicKeyToSpki(der);
+  }
+  if (nextTag === 0x30) {
+    const first = readDerElement(der, bodyOffset, der.length, provider);
+    const innerFirstTag = first.contentStart < first.end ? der[first.contentStart] : undefined;
+    // tbsCertificate starts with optional [0] version (0xA0) or INTEGER serialNumber (0x02).
+    // An SPKI AlgorithmIdentifier starts with OID (0x06) instead.
+    if (innerFirstTag === 0xa0 || innerFirstTag === 0x02) {
+      return extractSpkiFromX509Certificate(der, provider);
+    }
+    if (isCanonicalRsaSpkiDer(der, provider)) {
+      return der;
+    }
+    throw new PaymentError({
+      code: "validation",
+      provider,
+      message:
+        "Unrecognized RSA public key ASN.1 structure: expected SPKI, PKCS#1, or X.509 certificate.",
+    });
   }
   throw new PaymentError({
     code: "validation",
@@ -470,26 +557,20 @@ async function hashCryptoCacheKey(
   return `${namespace}:${bytesToHex(new Uint8Array(digest))}`;
 }
 
-async function importRsaPrivateKey(
+async function loadRsaPrivateKey(
   subtle: SubtleCrypto,
   privateKeyPemOrBase64: string,
   provider?: string,
 ): Promise<CryptoKey> {
-  const cacheKey = await hashCryptoCacheKey(subtle, "rsa-sign", privateKeyPemOrBase64);
-  const cached = getCachedCryptoKey(cacheKey);
-  if (cached) return cached;
-
   const pkcs8Der = normalizeToPkcs8Der(privateKeyPemOrBase64, provider);
   try {
-    const key = await subtle.importKey(
+    return await subtle.importKey(
       "pkcs8",
       toArrayBuffer(pkcs8Der),
       { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
       false,
       ["sign"],
     );
-    setCachedCryptoKey(cacheKey, key);
-    return key;
   } catch (cause) {
     throw new PaymentError({
       code: "validation",
@@ -500,26 +581,20 @@ async function importRsaPrivateKey(
   }
 }
 
-async function importRsaPublicKey(
+async function loadRsaPublicKey(
   subtle: SubtleCrypto,
   publicKeyPemOrBase64: string,
   provider?: string,
 ): Promise<CryptoKey> {
-  const cacheKey = await hashCryptoCacheKey(subtle, "rsa-verify", publicKeyPemOrBase64);
-  const cached = getCachedCryptoKey(cacheKey);
-  if (cached) return cached;
-
   const spkiDer = normalizeToSpkiDer(publicKeyPemOrBase64, provider);
   try {
-    const key = await subtle.importKey(
+    return await subtle.importKey(
       "spki",
       toArrayBuffer(spkiDer),
       { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
       false,
       ["verify"],
     );
-    setCachedCryptoKey(cacheKey, key);
-    return key;
   } catch (cause) {
     throw new PaymentError({
       code: "validation",
@@ -530,24 +605,56 @@ async function importRsaPublicKey(
   }
 }
 
-async function importHmacKey(
+async function loadHmacKey(
   subtle: SubtleCrypto,
   secretBytes: Uint8Array,
   usage: "sign" | "verify",
 ): Promise<CryptoKey> {
-  const cacheKey = await hashCryptoCacheKey(subtle, `hmac-${usage}`, secretBytes);
-  const cached = getCachedCryptoKey(cacheKey);
-  if (cached) return cached;
-
-  const key = await subtle.importKey(
+  return subtle.importKey(
     "raw",
     toArrayBuffer(secretBytes),
     { name: "HMAC", hash: "SHA-256" },
     false,
     [usage],
   );
-  setCachedCryptoKey(cacheKey, key);
-  return key;
+}
+
+async function loadAesGcmDecryptKey(
+  subtle: SubtleCrypto,
+  keyBytes: Uint8Array,
+): Promise<CryptoKey> {
+  return subtle.importKey("raw", toArrayBuffer(keyBytes), { name: "AES-GCM" }, false, ["decrypt"]);
+}
+
+async function importRsaPrivateKey(
+  subtle: SubtleCrypto,
+  privateKeyPemOrBase64: string,
+  provider?: string,
+): Promise<CryptoKey> {
+  const cacheKey = await hashCryptoCacheKey(subtle, "rsa-sign", privateKeyPemOrBase64);
+  return importWithGlobalCache(cacheKey, () =>
+    loadRsaPrivateKey(subtle, privateKeyPemOrBase64, provider),
+  );
+}
+
+async function importRsaPublicKey(
+  subtle: SubtleCrypto,
+  publicKeyPemOrBase64: string,
+  provider?: string,
+): Promise<CryptoKey> {
+  const cacheKey = await hashCryptoCacheKey(subtle, "rsa-verify", publicKeyPemOrBase64);
+  return importWithGlobalCache(cacheKey, () =>
+    loadRsaPublicKey(subtle, publicKeyPemOrBase64, provider),
+  );
+}
+
+async function importHmacKey(
+  subtle: SubtleCrypto,
+  secretBytes: Uint8Array,
+  usage: "sign" | "verify",
+): Promise<CryptoKey> {
+  const cacheKey = await hashCryptoCacheKey(subtle, `hmac-${usage}`, secretBytes);
+  return importWithGlobalCache(cacheKey, () => loadHmacKey(subtle, secretBytes, usage));
 }
 
 async function importAesGcmDecryptKey(
@@ -555,14 +662,7 @@ async function importAesGcmDecryptKey(
   keyBytes: Uint8Array,
 ): Promise<CryptoKey> {
   const cacheKey = await hashCryptoCacheKey(subtle, "aes-gcm-decrypt", keyBytes);
-  const cached = getCachedCryptoKey(cacheKey);
-  if (cached) return cached;
-
-  const key = await subtle.importKey("raw", toArrayBuffer(keyBytes), { name: "AES-GCM" }, false, [
-    "decrypt",
-  ]);
-  setCachedCryptoKey(cacheKey, key);
-  return key;
+  return importWithGlobalCache(cacheKey, () => loadAesGcmDecryptKey(subtle, keyBytes));
 }
 
 export async function rsaSignSha256(
@@ -655,7 +755,15 @@ export interface Aes256GcmDecryptInput {
   provider?: string;
 }
 
-export async function aes256GcmDecrypt(input: Aes256GcmDecryptInput): Promise<Uint8Array> {
+interface PreparedAesGcmDecrypt {
+  subtle: SubtleCrypto;
+  keyBytes: Uint8Array;
+  ivBytes: Uint8Array;
+  ciphertextBytes: Uint8Array;
+  associatedDataBytes?: Uint8Array;
+}
+
+function prepareAes256GcmDecrypt(input: Aes256GcmDecryptInput): PreparedAesGcmDecrypt {
   const subtle = assertSubtleCrypto(input.provider);
   const keyBytes = utf8ToBytes(input.key);
   if (keyBytes.length !== 32) {
@@ -691,27 +799,186 @@ export async function aes256GcmDecrypt(input: Aes256GcmDecryptInput): Promise<Ui
       message: "AES-256-GCM ciphertext is shorter than the 16-byte authentication tag.",
     });
   }
+  return {
+    subtle,
+    keyBytes,
+    ivBytes,
+    ciphertextBytes,
+    ...(input.associatedData !== undefined
+      ? { associatedDataBytes: utf8ToBytes(input.associatedData) }
+      : {}),
+  };
+}
 
-  const cryptoKey = await importAesGcmDecryptKey(subtle, keyBytes);
-
+async function decryptAes256Gcm(
+  prepared: PreparedAesGcmDecrypt,
+  cryptoKeyPromise: Promise<CryptoKey>,
+  provider?: string,
+): Promise<Uint8Array> {
+  const cryptoKey = await cryptoKeyPromise;
   const algorithm: AesGcmParams = {
     name: "AES-GCM",
-    iv: toArrayBuffer(ivBytes),
+    iv: toArrayBuffer(prepared.ivBytes),
     tagLength: 128,
-    ...(input.associatedData !== undefined
-      ? { additionalData: toArrayBuffer(utf8ToBytes(input.associatedData)) }
+    ...(prepared.associatedDataBytes !== undefined
+      ? { additionalData: toArrayBuffer(prepared.associatedDataBytes) }
       : {}),
   };
 
   try {
-    const plainBuffer = await subtle.decrypt(algorithm, cryptoKey, toArrayBuffer(ciphertextBytes));
+    const plainBuffer = await prepared.subtle.decrypt(
+      algorithm,
+      cryptoKey,
+      toArrayBuffer(prepared.ciphertextBytes),
+    );
     return new Uint8Array(plainBuffer);
   } catch (cause) {
     throw new PaymentError({
       code: "signature_invalid",
-      provider: input.provider,
+      provider,
       message: "AES-256-GCM authentication tag verification or decryption failed.",
       cause,
     });
   }
+}
+
+export async function aes256GcmDecrypt(input: Aes256GcmDecryptInput): Promise<Uint8Array> {
+  const prepared = prepareAes256GcmDecrypt(input);
+  const cryptoKeyPromise = importAesGcmDecryptKey(prepared.subtle, prepared.keyBytes);
+  return decryptAes256Gcm(prepared, cryptoKeyPromise, input.provider);
+}
+
+function getCryptoStoreMaterialKey(material: string | Uint8Array): string {
+  return typeof material === "string" ? `s:${material}` : `b:${bytesToHex(material)}`;
+}
+
+/**
+ * Per-provider-instance lazy WebCrypto key store.
+ *
+ * Keys are resolved once per distinct configured key material and cached as `Promise<CryptoKey>`
+ * (also deduplicating concurrent first-use imports). Because the store lives inside the provider
+ * instance closure, there is no cross-tenant eviction thrash, no SHA-256 cache-key hashing, and
+ * keys are naturally reclaimed when the provider instance is garbage collected.
+ *
+ * Use the module-level `rsaSignSha256` / `rsaVerifySha256` / ... functions when providers are
+ * constructed per request; they share a bounded global LRU cache keyed by SHA-256 digests.
+ */
+export interface CryptoKeyStore {
+  rsaSignSha256(
+    privateKeyPemOrBase64: string,
+    message: string | Uint8Array,
+    provider?: string,
+  ): Promise<string>;
+  rsaVerifySha256(
+    publicKeyPemOrBase64: string,
+    message: string | Uint8Array,
+    signatureBase64: string,
+    provider?: string,
+  ): Promise<boolean>;
+  hmacSha256Sign(
+    secret: string | Uint8Array,
+    message: string | Uint8Array,
+    provider?: string,
+  ): Promise<Uint8Array>;
+  hmacSha256Verify(
+    secret: string | Uint8Array,
+    message: string | Uint8Array,
+    expectedMac: Uint8Array,
+    provider?: string,
+  ): Promise<boolean>;
+  aes256GcmDecrypt(input: Aes256GcmDecryptInput): Promise<Uint8Array>;
+}
+
+export function createCryptoKeyStore(): CryptoKeyStore {
+  const keyCache = new Map<string, Promise<CryptoKey>>();
+
+  const getKey = (cacheKey: string, loader: () => Promise<CryptoKey>): Promise<CryptoKey> => {
+    const existing = keyCache.get(cacheKey);
+    if (existing) return existing;
+    const promise = loader();
+    keyCache.set(cacheKey, promise);
+    promise.catch(() => {
+      if (keyCache.get(cacheKey) === promise) {
+        keyCache.delete(cacheKey);
+      }
+    });
+    return promise;
+  };
+
+  return {
+    async rsaSignSha256(privateKeyPemOrBase64, message, provider) {
+      const subtle = assertSubtleCrypto(provider);
+      const cryptoKey = getKey(`rsa-sign:${privateKeyPemOrBase64}`, () =>
+        loadRsaPrivateKey(subtle, privateKeyPemOrBase64, provider),
+      );
+      const sigBuffer = await subtle.sign(
+        "RSASSA-PKCS1-v1_5",
+        await cryptoKey,
+        toArrayBuffer(utf8ToBytes(message)),
+      );
+      return bytesToBase64(new Uint8Array(sigBuffer));
+    },
+
+    async rsaVerifySha256(publicKeyPemOrBase64, message, signatureBase64, provider) {
+      const subtle = assertSubtleCrypto(provider);
+      const cryptoKey = getKey(`rsa-verify:${publicKeyPemOrBase64}`, () =>
+        loadRsaPublicKey(subtle, publicKeyPemOrBase64, provider),
+      );
+      let signatureBytes: Uint8Array;
+      try {
+        signatureBytes = base64ToBytes(signatureBase64, provider);
+      } catch {
+        return false;
+      }
+      return subtle.verify(
+        "RSASSA-PKCS1-v1_5",
+        await cryptoKey,
+        toArrayBuffer(signatureBytes),
+        toArrayBuffer(utf8ToBytes(message)),
+      );
+    },
+
+    async hmacSha256Sign(secret, message, provider) {
+      const subtle = assertSubtleCrypto(provider);
+      const secretBytes = utf8ToBytes(secret);
+      if (secretBytes.length === 0) {
+        throw new PaymentError({
+          code: "validation",
+          provider,
+          message: "HMAC secret key must not be empty.",
+        });
+      }
+      const cryptoKey = getKey(`hmac-sign:${getCryptoStoreMaterialKey(secret)}`, () =>
+        loadHmacKey(subtle, secretBytes, "sign"),
+      );
+      const mac = await subtle.sign("HMAC", await cryptoKey, toArrayBuffer(utf8ToBytes(message)));
+      return new Uint8Array(mac);
+    },
+
+    async hmacSha256Verify(secret, message, expectedMac, provider) {
+      const subtle = assertSubtleCrypto(provider);
+      const secretBytes = utf8ToBytes(secret);
+      if (secretBytes.length === 0 || expectedMac.length === 0) {
+        return false;
+      }
+      const cryptoKey = getKey(`hmac-verify:${getCryptoStoreMaterialKey(secret)}`, () =>
+        loadHmacKey(subtle, secretBytes, "verify"),
+      );
+      return subtle.verify(
+        "HMAC",
+        await cryptoKey,
+        toArrayBuffer(expectedMac),
+        toArrayBuffer(utf8ToBytes(message)),
+      );
+    },
+
+    async aes256GcmDecrypt(input) {
+      const prepared = prepareAes256GcmDecrypt(input);
+      const cryptoKeyPromise = getKey(
+        `aes-gcm-decrypt:${getCryptoStoreMaterialKey(input.key)}`,
+        () => loadAesGcmDecryptKey(prepared.subtle, prepared.keyBytes),
+      );
+      return decryptAes256Gcm(prepared, cryptoKeyPromise, input.provider);
+    },
+  };
 }

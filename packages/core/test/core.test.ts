@@ -3,11 +3,15 @@ import {
   assertCapability,
   assertCheckoutModeSupported,
   assertMinorUnitAmount,
+  CURRENCY_EXPONENTS,
   createPaymentClient,
+  DEFAULT_MAX_RESPONSE_BYTES,
   edgeFetch,
   edgeFetchRaw,
   extractRawWebhook,
+  extractRequestId,
   freezeCapabilities,
+  getCurrencyExponent,
   isPaymentError,
   mapHttpStatusToErrorCode,
   normalizeCurrency,
@@ -17,9 +21,11 @@ import {
   type PaymentProvider,
 } from "../src/index.js";
 import {
+  assertAllowedProviderOptionKeys,
   attachProviderMaxWebhookBodyBytes,
   formatRfc3339CstTimestamp,
   getProviderMaxWebhookBodyBytes,
+  getProviderOptionsEntry,
   isWebhookSizeChecked,
   markWebhookSizeChecked,
   normalizeBaseUrl,
@@ -28,8 +34,10 @@ import {
   trimString,
   unixSecondsToIso,
   validateBillingInterval,
+  validateIdempotencyKey,
   validateMaxBodyBytes,
   validatePaymentType,
+  validateQuantity,
   validateRuntimeMode,
   validateTimeoutMs,
   validateWebhookToleranceSeconds,
@@ -750,5 +758,376 @@ describe("@paykeel/core — raw webhook extraction & non-retry HTTP safety", () 
     await expect(
       extractRawWebhook(badChunkReq as unknown as Request, "stripe"),
     ).rejects.toMatchObject({ code: "validation", provider: "stripe" });
+  });
+});
+
+describe("@paykeel/core — currency exponents, requestId tracking, safe serialization & providerOptions", () => {
+  it("exposes frozen ISO 4217 currency exponents for zero/three/four-decimal currencies", () => {
+    expect(Object.isFrozen(CURRENCY_EXPONENTS)).toBe(true);
+    expect(CURRENCY_EXPONENTS.JPY).toBe(0);
+    expect(CURRENCY_EXPONENTS.KRW).toBe(0);
+    expect(CURRENCY_EXPONENTS.VND).toBe(0);
+    expect(CURRENCY_EXPONENTS.BHD).toBe(3);
+    expect(CURRENCY_EXPONENTS.KWD).toBe(3);
+    expect(CURRENCY_EXPONENTS.OMR).toBe(3);
+    expect(CURRENCY_EXPONENTS.CLF).toBe(4);
+
+    expect(getCurrencyExponent("usd")).toBe(2);
+    expect(getCurrencyExponent(" CNY ")).toBe(2);
+    expect(getCurrencyExponent("jpy")).toBe(0);
+    expect(getCurrencyExponent("KWD")).toBe(3);
+    expect(getCurrencyExponent("clf")).toBe(4);
+    expect(getCurrencyExponent("ZZZ")).toBe(2);
+    expect(() => getCurrencyExponent("US", "stripe")).toThrowError(
+      expect.objectContaining({ code: "validation", provider: "stripe" }),
+    );
+  });
+
+  it("serializes PaymentError with toJSON() while excluding raw upstream payloads", () => {
+    const err = new PaymentError({
+      code: "provider_error",
+      provider: "stripe",
+      message: "boom",
+      statusCode: 502,
+      providerCode: "api_error",
+      requestId: "req_123",
+      isWriteUnknown: true,
+      raw: { secret: "sk_live_should_not_leak", token: "tok_123" },
+      cause: new Error("inner"),
+    });
+    expect(err.requestId).toBe("req_123");
+    expect(err.isWriteUnknown).toBe(true);
+    expect(err.toJSON()).toEqual({
+      name: "PaymentError",
+      code: "provider_error",
+      message: "boom",
+      provider: "stripe",
+      statusCode: 502,
+      providerCode: "api_error",
+      requestId: "req_123",
+      isWriteUnknown: true,
+    });
+    const json = JSON.stringify(err);
+    expect(json).not.toContain("sk_live_should_not_leak");
+    expect(json).not.toContain("tok_123");
+    expect(JSON.parse(json)).toMatchObject({
+      name: "PaymentError",
+      code: "provider_error",
+      requestId: "req_123",
+    });
+    expect(err.raw).toEqual({
+      secret: "sk_live_should_not_leak",
+      token: "tok_123",
+    });
+    // Optional fields remain present on the object but serialize away as undefined
+    const minimal = new PaymentError({ code: "unsupported", message: "nope" });
+    expect(minimal.isWriteUnknown).toBe(false);
+    expect(minimal.toJSON().isWriteUnknown).toBe(false);
+    expect(JSON.parse(JSON.stringify(minimal))).toEqual({
+      name: "PaymentError",
+      code: "unsupported",
+      message: "nope",
+      isWriteUnknown: false,
+    });
+  });
+
+  it("validates quantity, idempotency keys (255-byte limit), and typed providerOptions", () => {
+    expect(validateQuantity(undefined, "stripe")).toBe(1);
+    expect(validateQuantity(5, "stripe")).toBe(5);
+    for (const bad of [0, -1, 1.5, Number.NaN, "2", null]) {
+      expect(() => validateQuantity(bad, "stripe")).toThrowError(
+        expect.objectContaining({ code: "validation", provider: "stripe" }),
+      );
+    }
+
+    expect(validateIdempotencyKey(undefined, "stripe")).toBeUndefined();
+    expect(validateIdempotencyKey("ord_1", "stripe")).toBe("ord_1");
+    expect(validateIdempotencyKey("a".repeat(255), "stripe")).toBe("a".repeat(255));
+    for (const bad of ["", "   ", 123, null, "a".repeat(256), "é".repeat(128)]) {
+      expect(() => validateIdempotencyKey(bad, "stripe")).toThrowError(
+        expect.objectContaining({ code: "validation", provider: "stripe" }),
+      );
+    }
+    expect(validateIdempotencyKey("é".repeat(127), "stripe")).toBe("é".repeat(127));
+
+    expect(getProviderOptionsEntry(undefined, "stripe", "stripe")).toBeUndefined();
+    expect(getProviderOptionsEntry({}, "stripe", "stripe")).toBeUndefined();
+    expect(getProviderOptionsEntry({ stripe: { quantity: 2 } }, "stripe", "stripe")).toEqual({
+      quantity: 2,
+    });
+    expect(
+      getProviderOptionsEntry({ stripe: undefined, wechat: undefined }, "stripe", "stripe"),
+    ).toBeUndefined();
+    expect(() => getProviderOptionsEntry("bad", "stripe", "stripe")).toThrowError(
+      expect.objectContaining({ code: "validation", provider: "stripe" }),
+    );
+    expect(() => getProviderOptionsEntry([], "stripe", "stripe")).toThrowError(
+      expect.objectContaining({ code: "validation", provider: "stripe" }),
+    );
+    expect(() => getProviderOptionsEntry({ paypal: {} }, "stripe", "stripe")).toThrowError(
+      expect.objectContaining({ code: "validation", provider: "stripe" }),
+    );
+    expect(() =>
+      getProviderOptionsEntry({ alipay: { target: "page" } }, "stripe", "stripe"),
+    ).toThrowError(expect.objectContaining({ code: "validation", provider: "stripe" }));
+    expect(() => getProviderOptionsEntry({ stripe: "nope" }, "stripe", "stripe")).toThrowError(
+      expect.objectContaining({ code: "validation", provider: "stripe" }),
+    );
+    expect(() => getProviderOptionsEntry({ stripe: [] }, "stripe", "stripe")).toThrowError(
+      expect.objectContaining({ code: "validation", provider: "stripe" }),
+    );
+
+    expect(() =>
+      assertAllowedProviderOptionKeys(
+        { trialDays: 7, locale: "zh" },
+        ["trialDays"],
+        "stripe",
+        "stripe",
+      ),
+    ).toThrowError(expect.objectContaining({ code: "validation", provider: "stripe" }));
+    expect(() => assertAllowedProviderOptionKeys({}, [], "stripe", "stripe")).not.toThrow();
+    expect(() =>
+      assertAllowedProviderOptionKeys({ trialDays: 7 }, ["trialDays"], "stripe", "stripe"),
+    ).not.toThrow();
+  });
+
+  it("extracts upstream request IDs from provider-specific headers and tolerates malformed Headers", () => {
+    expect(extractRequestId(undefined)).toBeUndefined();
+    expect(extractRequestId(new Headers())).toBeUndefined();
+    expect(extractRequestId(new Headers({ "stripe-request-id": "  req_stripe  " }))).toBe(
+      "req_stripe",
+    );
+    expect(extractRequestId(new Headers({ "wechatpay-request-id": "req_wx" }))).toBe("req_wx");
+    expect(extractRequestId(new Headers({ "alipay-trace-id": "req_ali" }))).toBe("req_ali");
+    expect(extractRequestId(new Headers({ "request-id": "req_generic" }))).toBe("req_generic");
+    expect(extractRequestId(new Headers({ "x-request-id": "req_x" }))).toBe("req_x");
+    // Earlier provider-specific headers take precedence over generic fallbacks
+    expect(
+      extractRequestId(
+        new Headers({
+          "x-request-id": "req_x",
+          "stripe-request-id": "req_stripe",
+          "request-id": "req_generic",
+        }),
+      ),
+    ).toBe("req_stripe");
+    expect(
+      extractRequestId({
+        get() {
+          throw new Error("unsupported header");
+        },
+      } as unknown as Headers),
+    ).toBeUndefined();
+  });
+
+  it("enforces redirect:'error' by default, validates transport options, and streams with maxResponseBytes", async () => {
+    expect(DEFAULT_MAX_RESPONSE_BYTES).toBe(4 * 1024 * 1024);
+
+    const seenInits: Array<RequestInit | undefined> = [];
+    const fetchSpy = async (_input: string | URL | Request, init?: RequestInit) => {
+      seenInits.push(init);
+      return new Response("ok", { status: 200 });
+    };
+    await edgeFetch({
+      url: "https://api.provider.test/v1/x",
+      method: "GET",
+      provider: "stripe",
+      fetch: fetchSpy,
+    });
+    await edgeFetchRaw({
+      url: "https://api.provider.test/v1/x",
+      method: "GET",
+      provider: "stripe",
+      fetch: fetchSpy,
+    });
+    expect(seenInits).toHaveLength(2);
+    expect(seenInits[0]?.redirect).toBe("error");
+    expect(seenInits[1]?.redirect).toBe("error");
+
+    await edgeFetch({
+      url: "https://api.provider.test/v1/x",
+      method: "GET",
+      provider: "stripe",
+      redirect: "follow",
+      maxResponseBytes: 10,
+      fetch: async (_input, init) => {
+        expect(init?.redirect).toBe("follow");
+        return new Response("0123456789");
+      },
+    });
+    await edgeFetchRaw({
+      url: "https://api.provider.test/v1/x",
+      method: "GET",
+      provider: "stripe",
+      redirect: "manual",
+      maxResponseBytes: 0,
+      fetch: async (_input, init) => {
+        expect(init?.redirect).toBe("manual");
+        return new Response("x".repeat(128));
+      },
+    });
+
+    for (const badRedirect of ["bogus", "", null]) {
+      await expect(
+        edgeFetchRaw({
+          url: "https://api.provider.test/v1/x",
+          method: "GET",
+          provider: "stripe",
+          redirect: badRedirect as unknown as RequestRedirect,
+          fetch: fetchSpy,
+        }),
+      ).rejects.toMatchObject({ code: "validation", provider: "stripe" });
+    }
+    for (const badMax of [-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, "10"]) {
+      await expect(
+        edgeFetchRaw({
+          url: "https://api.provider.test/v1/x",
+          method: "GET",
+          provider: "stripe",
+          maxResponseBytes: badMax as unknown as number,
+          fetch: fetchSpy,
+        }),
+      ).rejects.toMatchObject({ code: "validation", provider: "stripe" });
+      await expect(
+        edgeFetch({
+          url: "https://api.provider.test/v1/x",
+          method: "GET",
+          provider: "stripe",
+          maxResponseBytes: badMax as unknown as number,
+          fetch: fetchSpy,
+        }),
+      ).rejects.toMatchObject({ code: "validation", provider: "stripe" });
+    }
+
+    // Streaming overflow cancels the active reader and reports provider_error
+    let cancelCalled = false;
+    let pulls = 0;
+    const overflowing = await edgeFetchRaw({
+      url: "https://api.provider.test/v1/stream",
+      method: "GET",
+      operation: "read",
+      provider: "stripe",
+      maxResponseBytes: 8,
+      fetch: async () =>
+        new Response(
+          new ReadableStream<Uint8Array>({
+            pull(controller) {
+              pulls += 1;
+              controller.enqueue(new Uint8Array(6));
+            },
+            cancel() {
+              cancelCalled = true;
+            },
+          }),
+          { status: 200 },
+        ),
+    }).catch((err) => err);
+    expect(overflowing).toBeInstanceOf(PaymentError);
+    expect(overflowing).toMatchObject({ code: "provider_error", provider: "stripe" });
+    expect(cancelCalled).toBe(true);
+    expect(pulls).toBeLessThanOrEqual(3);
+
+    // ...but non-stream fallback path also enforces cap
+    await expect(
+      edgeFetchRaw({
+        url: "https://api.provider.test/v1/fallback",
+        method: "GET",
+        provider: "creem",
+        maxResponseBytes: 4,
+        fetch: async () =>
+          ({
+            status: 200,
+            ok: true,
+            headers: new Headers(),
+            body: null,
+            arrayBuffer: async () => new TextEncoder().encode("12345").buffer,
+          }) as unknown as Response,
+      }),
+    ).rejects.toMatchObject({ code: "provider_error", provider: "creem" });
+
+    // At-cap success, chunk normalization (DataView / ArrayBuffer / empty skipped),
+    // requestId extraction, and timeout cancellation of active reader.
+    const raw = await edgeFetchRaw({
+      url: "https://api.provider.test/v1/ok",
+      method: "GET",
+      provider: "stripe",
+      maxResponseBytes: 6,
+      fetch: async () =>
+        new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(new Uint8Array([0x68])); // h
+              controller.enqueue(new Uint8Array(0));
+              controller.enqueue(
+                new DataView(new TextEncoder().encode("ello").buffer) as unknown as Uint8Array,
+              );
+              controller.enqueue(new TextEncoder().encode("!").buffer as unknown as Uint8Array);
+              controller.close();
+            },
+          }),
+          {
+            status: 200,
+            headers: { "Stripe-Request-Id": " req_stream_1 " },
+          },
+        ),
+    });
+    expect(raw.rawText).toBe("hello!");
+    expect(raw.requestId).toBe("req_stream_1");
+    expect(raw.ok).toBe(true);
+
+    // Reader read timeout cancels reader (activeReader cancellation path)
+    let timeoutReaderCanceled = false;
+    await expect(
+      edgeFetchRaw({
+        url: "https://api.provider.test/v1/slow",
+        method: "GET",
+        provider: "stripe",
+        timeoutMs: 25,
+        fetch: async () =>
+          new Response(
+            new ReadableStream<Uint8Array>({
+              pull() {
+                return new Promise(() => {});
+              },
+              cancel() {
+                timeoutReaderCanceled = true;
+              },
+            }),
+            { status: 200 },
+          ),
+      }),
+    ).rejects.toMatchObject({ code: "network_error", provider: "stripe", isWriteUnknown: true });
+    expect(timeoutReaderCanceled).toBe(true);
+
+    // Timeout race before fetch resolves
+    await expect(
+      edgeFetchRaw({
+        url: "https://api.provider.test/v1/slow-fetch",
+        method: "GET",
+        operation: "read",
+        provider: "stripe",
+        timeoutMs: 20,
+        fetch: () => new Promise<Response>(() => {}),
+      }),
+    ).rejects.toMatchObject({ code: "network_error", provider: "stripe", isWriteUnknown: false });
+
+    // Non-Response-like body with undefined body reads via arrayBuffer fallback
+    const fallbackOk = await edgeFetchRaw({
+      url: "https://api.provider.test/v1/resp-like",
+      method: "GET",
+      provider: "alipay",
+      fetch: async () =>
+        ({
+          status: 201,
+          ok: true,
+          headers: undefined,
+          body: null,
+          arrayBuffer: async () => new TextEncoder().encode('{"ok":1}').buffer,
+        }) as unknown as Response,
+      maxResponseBytes: 0,
+    });
+    expect(fallbackOk.status).toBe(201);
+    expect(fallbackOk.rawText).toBe('{"ok":1}');
+    expect(fallbackOk.requestId).toBeUndefined();
   });
 });

@@ -7,6 +7,7 @@ import {
   bytesToHex,
   bytesToUtf8,
   clearWebCryptoKeyCache,
+  createCryptoKeyStore,
   extractSpkiFromX509Certificate,
   formatRfc3339CstTimestamp,
   hexToBytes,
@@ -357,8 +358,379 @@ describe("@paykeel/core/internal — WeChat Pay APIv3 AEAD_AES_256_GCM decryptio
       true,
     );
     clearWebCryptoKeyCache();
-    for (let i = 0; i < 132; i++) {
+    for (let i = 0; i < 260; i++) {
       await hmacSha256Sign(`evict_secret_${i}`, "p");
+    }
+  });
+});
+
+describe("@paykeel/core/internal — strict DER/X.509 boundaries, chunked base64 and per-instance key store", () => {
+  it("rejects non-canonical DER lengths, trailing X.509 bytes, multi-PEM chains, and malformed key envelopes", async () => {
+    // Non-canonical long-form length for a short (<128) length
+    const nonMinimal = new Uint8Array([0x30, 0x81, 0x03, 0x02, 0x01, 0x00]);
+    await expect(rsaVerifySha256("not-a-key", "m", "AAAA", "wechat")).rejects.toBeDefined();
+    expect(() =>
+      extractSpkiFromX509Certificate(
+        new Uint8Array([0x30, 0x81, 0x05, 0x30, 0x03, 0x02, 0x01]),
+        "wechat",
+      ),
+    ).toThrowError(expect.objectContaining({ code: "validation", provider: "wechat" }));
+    expect(() => extractSpkiFromX509Certificate(nonMinimal, "wechat")).toThrowError(
+      expect.objectContaining({ code: "validation", provider: "wechat" }),
+    );
+
+    // Long-form length with leading zero octet (0x82 0x00 0x80...)
+    const leadingZero = new Uint8Array(4 + 0x80);
+    leadingZero.set([0x30, 0x82, 0x00, 0x80], 0);
+    expect(() => extractSpkiFromX509Certificate(leadingZero, "wechat")).toThrowError(
+      expect.objectContaining({ code: "validation", provider: "wechat" }),
+    );
+
+    // Indefinite length (numLenOctets === 0) and >4 length octets
+    expect(() =>
+      extractSpkiFromX509Certificate(new Uint8Array([0x30, 0x80]), "wechat"),
+    ).toThrowError(expect.objectContaining({ code: "validation", provider: "wechat" }));
+    expect(() =>
+      extractSpkiFromX509Certificate(
+        new Uint8Array([0x30, 0x86, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06]),
+        "wechat",
+      ),
+    ).toThrowError(expect.objectContaining({ code: "validation", provider: "wechat" }));
+
+    // Out-of-bounds declared length
+    expect(() =>
+      extractSpkiFromX509Certificate(new Uint8Array([0x30, 0x05, 0x02]), "wechat"),
+    ).toThrowError(expect.objectContaining({ code: "validation", provider: "wechat" }));
+
+    // Valid X.509 DER with trailing garbage bytes must be rejected
+    const certDer = base64ToBytes(stripPemHeaders(RSA_X509_CERT_PEM));
+    const withTrailing = new Uint8Array(certDer.length + 1);
+    withTrailing.set(certDer);
+    withTrailing[certDer.length] = 0x00;
+    expect(() => extractSpkiFromX509Certificate(withTrailing, "wechat")).toThrowError(
+      expect.objectContaining({ code: "validation", provider: "wechat" }),
+    );
+
+    // Wrong outer tag / tbs tag / X.509 tbs field order / SPKI tag
+    expect(() =>
+      extractSpkiFromX509Certificate(new Uint8Array([0x31, 0x02, 0x05, 0x00]), "wechat"),
+    ).toThrowError(expect.objectContaining({ code: "validation", provider: "wechat" }));
+    expect(() =>
+      extractSpkiFromX509Certificate(new Uint8Array([0x30, 0x03, 0x02, 0x01, 0x00]), "wechat"),
+    ).toThrowError(expect.objectContaining({ code: "validation", provider: "wechat" }));
+    // tbs starts with [0] version then wrong serial tag (0x05 instead of 0x02)
+    expect(() =>
+      extractSpkiFromX509Certificate(
+        new Uint8Array([0x30, 0x07, 0x30, 0x05, 0xa0, 0x00, 0x05, 0x00, 0x00]),
+        "wechat",
+      ),
+    ).toThrowError(expect.objectContaining({ code: "validation", provider: "wechat" }));
+    // tbs with valid v1 layout but SPKI tag is INTEGER (not SEQUENCE)
+    expect(() =>
+      extractSpkiFromX509Certificate(
+        new Uint8Array([
+          0x30, 0x18, 0x30, 0x16, 0x02, 0x01, 0x01, 0x30, 0x00, 0x30, 0x00, 0x30, 0x00, 0x30, 0x00,
+          0x02, 0x01, 0x00,
+        ]),
+        "wechat",
+      ),
+    ).toThrowError(expect.objectContaining({ code: "validation", provider: "wechat" }));
+    // Valid v1 tbs with SPKI SEQUENCE extracts successfully
+    const minimalSpki = extractSpkiFromX509Certificate(
+      new Uint8Array([
+        0x30, 0x11, 0x30, 0x0f, 0x02, 0x01, 0x01, 0x30, 0x00, 0x30, 0x00, 0x30, 0x00, 0x30, 0x00,
+        0x30, 0x02, 0x05, 0x00,
+      ]),
+      "wechat",
+    );
+    expect(Array.from(minimalSpki)).toEqual([0x30, 0x02, 0x05, 0x00]);
+
+    // Bare Base64 X.509 certificate is detected via tbs inner tag [0]/INTEGER
+    const bareCert = stripPemHeaders(RSA_X509_CERT_PEM);
+    expect(
+      await rsaVerifySha256(bareCert, CANONICAL_WECHAT_SIGN_MSG, OPENSSL_EXPECTED_SIG_B64),
+    ).toBe(true);
+
+    // Bare Base64 X.509 v1 cert (inner tbs first tag is INTEGER) also detected
+    const bareCertDer = base64ToBytes(bareCert);
+    expect(
+      Array.from(extractSpkiFromX509Certificate(bareCertDer, "wechat")).length,
+    ).toBeGreaterThan(200);
+
+    // Multiple PEM blocks (certificate chains) are rejected for both public and private keys
+    const multiPubPem = `${RSA_SPKI_PEM}\n${RSA_X509_CERT_PEM}`;
+    await expect(
+      rsaVerifySha256(multiPubPem, "msg", OPENSSL_EXPECTED_SIG_B64, "wechat"),
+    ).rejects.toMatchObject({ code: "validation", provider: "wechat" });
+    const multiPrivPem = `${RSA_PKCS8_PEM}\n${RSA_PKCS1_PEM}`;
+    await expect(rsaSignSha256(multiPrivPem, "msg", "alipay")).rejects.toMatchObject({
+      code: "validation",
+      provider: "alipay",
+    });
+
+    // Mismatched / malformed PEM markers
+    await expect(
+      rsaVerifySha256(
+        `-----BEGIN PUBLIC KEY-----\n${stripPemHeaders(RSA_SPKI_PEM)}\n-----END CERTIFICATE-----`,
+        "msg",
+        OPENSSL_EXPECTED_SIG_B64,
+        "wechat",
+      ),
+    ).rejects.toMatchObject({ code: "validation", provider: "wechat" });
+    await expect(rsaSignSha256("-----BEGIN", "msg", "alipay")).rejects.toMatchObject({
+      code: "validation",
+      provider: "alipay",
+    });
+
+    // Unsupported PEM labels
+    await expect(
+      rsaVerifySha256(
+        `-----BEGIN EC PUBLIC KEY-----\nMIIB\n-----END EC PUBLIC KEY-----`,
+        "msg",
+        "AAAA",
+        "wechat",
+      ),
+    ).rejects.toMatchObject({ code: "validation", provider: "wechat" });
+    await expect(
+      rsaSignSha256(
+        `-----BEGIN EC PRIVATE KEY-----\nMIIB\n-----END EC PRIVATE KEY-----`,
+        "msg",
+        "alipay",
+      ),
+    ).rejects.toMatchObject({ code: "validation", provider: "alipay" });
+
+    // Bare private key with invalid DER structures
+    const badPrivTooShort = bytesToBase64(new Uint8Array([0x30, 0x03, 0x02, 0x01, 0x00]));
+    await expect(rsaSignSha256(badPrivTooShort, "msg", "alipay")).rejects.toMatchObject({
+      code: "validation",
+      provider: "alipay",
+    });
+    const badPrivVersion = bytesToBase64(
+      new Uint8Array([0x30, 0x06, 0x02, 0x01, 0x02, 0x05, 0x00, 0x00]),
+    );
+    await expect(rsaSignSha256(badPrivVersion, "msg", "alipay")).rejects.toMatchObject({
+      code: "validation",
+      provider: "alipay",
+    });
+    const badPrivNextTag = bytesToBase64(
+      new Uint8Array([0x30, 0x06, 0x02, 0x01, 0x00, 0x04, 0x01, 0x00]),
+    );
+    await expect(rsaSignSha256(badPrivNextTag, "msg", "alipay")).rejects.toMatchObject({
+      code: "validation",
+      provider: "alipay",
+    });
+    expect(() =>
+      extractSpkiFromX509Certificate(new Uint8Array([0x30, 0x00]), "wechat"),
+    ).toThrowError(expect.objectContaining({ code: "validation", provider: "wechat" }));
+
+    // Bare public key with non-RSA SPKI inner structure (OID mismatch / missing BIT STRING)
+    const fakeSpkiInner = new Uint8Array([0x30, 0x07, 0x30, 0x03, 0x06, 0x01, 0x2a, 0x03, 0x00]);
+    await expect(
+      rsaVerifySha256(bytesToBase64(fakeSpkiInner), "msg", "AAAA", "wechat"),
+    ).rejects.toMatchObject({ code: "validation", provider: "wechat" });
+    // Rogue bare certificate-like inner tag (0xA0) flows into X.509 extraction and fails cleanly
+    const fakeCertLike = new Uint8Array([0x30, 0x06, 0x30, 0x04, 0xa0, 0x02, 0x02, 0x00]);
+    await expect(
+      rsaVerifySha256(bytesToBase64(fakeCertLike), "msg", "AAAA", "wechat"),
+    ).rejects.toMatchObject({ code: "validation", provider: "wechat" });
+    // Bare public key truncated after outer sequence header
+    await expect(
+      rsaVerifySha256(
+        bytesToBase64(new Uint8Array([0x30, 0x02, 0x30, 0x00])),
+        "msg",
+        "AAAA",
+        "wechat",
+      ),
+    ).rejects.toMatchObject({ code: "validation", provider: "wechat" });
+    await expect(
+      rsaVerifySha256(
+        bytesToBase64(new Uint8Array([0x30, 0x04, 0x30, 0x02, 0x05, 0x00])),
+        "msg",
+        "AAAA",
+        "wechat",
+      ),
+    ).rejects.toMatchObject({ code: "validation", provider: "wechat" });
+    // Non-canonical inner DER encountered while validating SPKI propagates validation error
+    const nonCanonicalInner = new Uint8Array([
+      0x30, 0x09, 0x30, 0x81, 0x03, 0x06, 0x01, 0x2a, 0x03, 0x00, 0x00,
+    ]);
+    await expect(
+      rsaVerifySha256(bytesToBase64(nonCanonicalInner), "msg", "AAAA", "wechat"),
+    ).rejects.toMatchObject({ code: "validation", provider: "wechat" });
+    // Valid SPKI structure with rsaEncryption OID but wrong BIT STRING tag/end
+    const wrongBitString = new Uint8Array([
+      0x30, 0x13, 0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01,
+      0x05, 0x00, 0x04, 0x02, 0x00, 0x00,
+    ]);
+    await expect(
+      rsaVerifySha256(bytesToBase64(wrongBitString), "msg", "AAAA", "wechat"),
+    ).rejects.toMatchObject({ code: "validation", provider: "wechat" });
+  });
+
+  it("round-trips large payloads through chunked base64 and validates ciphertext inputs", async () => {
+    const large = new Uint8Array(0x8000 * 2 + 17);
+    for (let i = 0; i < large.length; i++) large[i] = i & 0xff;
+    const encoded = bytesToBase64(large);
+    expect(base64ToBytes(encoded)).toEqual(large);
+    expect(base64ToBytes(` \n${encoded.slice(0, 20)}\r\n${encoded.slice(20)} `)).toEqual(large);
+
+    // Empty key/nonce validation in aes256GcmDecrypt
+    await expect(
+      aes256GcmDecrypt({
+        key: "0123456789abcdef0123456789abcdef",
+        nonce: "",
+        ciphertextBase64: "AAAA",
+        provider: "wechat",
+      }),
+    ).rejects.toMatchObject({ code: "validation", provider: "wechat" });
+    expect(() => base64ToBytes("", "alipay")).toThrowError(
+      expect.objectContaining({ code: "validation", provider: "alipay" }),
+    );
+  });
+
+  it("createCryptoKeyStore lazily caches keys per instance, deduplicates concurrent imports, and evicts failures", async () => {
+    const store = createCryptoKeyStore();
+    clearWebCryptoKeyCache();
+    const spy = vi.spyOn(globalThis.crypto.subtle, "importKey");
+    try {
+      // Concurrent verifies share a single importKey call (lazy Promise cache)
+      const [r1, r2] = await Promise.all([
+        store.rsaVerifySha256(
+          RSA_SPKI_PEM,
+          CANONICAL_WECHAT_SIGN_MSG,
+          OPENSSL_EXPECTED_SIG_B64,
+          "wechat",
+        ),
+        store.rsaVerifySha256(
+          RSA_SPKI_PEM,
+          CANONICAL_WECHAT_SIGN_MSG,
+          OPENSSL_EXPECTED_SIG_B64,
+          "wechat",
+        ),
+      ]);
+      expect(r1).toBe(true);
+      expect(r2).toBe(true);
+      expect(spy).toHaveBeenCalledTimes(1);
+
+      // Invalid signature base64 returns false without re-importing
+      expect(
+        await store.rsaVerifySha256(RSA_SPKI_PEM, CANONICAL_WECHAT_SIGN_MSG, "!!bad!!", "wechat"),
+      ).toBe(false);
+      expect(spy).toHaveBeenCalledTimes(1);
+
+      // Tampered message verifies false using cached key
+      expect(
+        await store.rsaVerifySha256(RSA_SPKI_PEM, "tampered", OPENSSL_EXPECTED_SIG_B64, "wechat"),
+      ).toBe(false);
+
+      const sig = await store.rsaSignSha256(RSA_PKCS8_PEM, CANONICAL_WECHAT_SIGN_MSG, "wechat");
+      expect(sig).toBe(OPENSSL_EXPECTED_SIG_B64);
+      const signCalls = spy.mock.calls.length;
+      await store.rsaSignSha256(RSA_PKCS8_PEM, "another-message", "wechat");
+      expect(spy.mock.calls.length).toBe(signCalls);
+
+      const mac = await store.hmacSha256Sign("whsec_store_secret", "payload", "stripe");
+      expect(await store.hmacSha256Verify("whsec_store_secret", "payload", mac, "stripe")).toBe(
+        true,
+      );
+      expect(
+        await store.hmacSha256Verify(utf8ToBytes("whsec_store_secret"), "payload", mac, "stripe"),
+      ).toBe(true);
+      expect(
+        await store.hmacSha256Verify("whsec_store_secret", "payload", new Uint8Array(), "stripe"),
+      ).toBe(false);
+      await expect(store.hmacSha256Sign("", "payload", "stripe")).rejects.toMatchObject({
+        code: "validation",
+        provider: "stripe",
+      });
+      expect(await store.hmacSha256Verify("", "payload", mac, "stripe")).toBe(false);
+
+      const apiV3Key = "0123456789abcdef0123456789abcdef";
+      const encoder = new TextEncoder();
+      const cryptoKey = await globalThis.crypto.subtle.importKey(
+        "raw",
+        encoder.encode(apiV3Key),
+        { name: "AES-GCM" },
+        false,
+        ["encrypt"],
+      );
+      const iv = encoder.encode("123456789012");
+      const cipher = await globalThis.crypto.subtle.encrypt(
+        { name: "AES-GCM", iv, tagLength: 128 },
+        cryptoKey,
+        encoder.encode('{"store":true}'),
+      );
+      const decrypted = await store.aes256GcmDecrypt({
+        key: apiV3Key,
+        nonce: iv,
+        ciphertextBase64: bytesToBase64(new Uint8Array(cipher)),
+        provider: "wechat",
+      });
+      expect(JSON.parse(bytesToUtf8(decrypted))).toEqual({ store: true });
+      await expect(
+        store.aes256GcmDecrypt({
+          key: apiV3Key,
+          nonce: iv,
+          ciphertextBase64: bytesToBase64(new Uint8Array(4)),
+          provider: "wechat",
+        }),
+      ).rejects.toMatchObject({ code: "signature_invalid", provider: "wechat" });
+
+      // Failed loader is evicted so a retry attempts importKey again rather than caching rejection.
+      // A structurally-valid SPKI body under a PRIVATE KEY label passes DER parsing and fails inside importKey.
+      const badPrivPem = `-----BEGIN PRIVATE KEY-----\n${stripPemHeaders(RSA_SPKI_PEM)}\n-----END PRIVATE KEY-----`;
+      const beforeFailure = spy.mock.calls.length;
+      await expect(store.rsaSignSha256(badPrivPem, "msg", "wechat")).rejects.toMatchObject({
+        code: "validation",
+        provider: "wechat",
+      });
+      const afterFirstFailure = spy.mock.calls.length;
+      expect(afterFirstFailure).toBe(beforeFailure + 1);
+      await expect(store.rsaSignSha256(badPrivPem, "msg", "wechat")).rejects.toMatchObject({
+        code: "validation",
+        provider: "wechat",
+      });
+      expect(spy.mock.calls.length).toBe(afterFirstFailure + 1);
+
+      // Structurally-valid parse failures reject before importKey and are likewise not cached as success
+      const beforePubFailure = spy.mock.calls.length;
+      await expect(
+        store.rsaVerifySha256("not-valid-pub", "msg", "AAAA", "wechat"),
+      ).rejects.toMatchObject({ code: "validation", provider: "wechat" });
+      expect(spy.mock.calls.length).toBe(beforePubFailure);
+
+      const badPemCert = "-----BEGIN CERTIFICATE-----\nMIIBAg==\n-----END CERTIFICATE-----";
+      await expect(
+        store.rsaVerifySha256(badPemCert, "msg", "AAAA", "wechat"),
+      ).rejects.toMatchObject({ code: "validation", provider: "wechat" });
+      expect(spy.mock.calls.length).toBe(beforePubFailure);
+
+      // PKCS#1 body under a PUBLIC KEY label reaches importKey and fails; retry evicts the rejected promise.
+      const badPubPem = `-----BEGIN PUBLIC KEY-----\n${stripPemHeaders(RSA_PKCS1_PUB_PEM)}\n-----END PUBLIC KEY-----`;
+      await expect(store.rsaVerifySha256(badPubPem, "msg", "AAAA", "wechat")).rejects.toMatchObject(
+        { code: "validation", provider: "wechat" },
+      );
+      const callsAfterPubImportFail = spy.mock.calls.length;
+      expect(callsAfterPubImportFail).toBe(beforePubFailure + 1);
+      await expect(store.rsaVerifySha256(badPubPem, "msg", "AAAA", "wechat")).rejects.toMatchObject(
+        { code: "validation", provider: "wechat" },
+      );
+      expect(spy.mock.calls.length).toBe(callsAfterPubImportFail + 1);
+
+      // HMAC failure eviction path: empty secret rejects before import; non-empty invalid never fails importKey,
+      // so verify the key cache holds independent entries per material representation.
+      const bytesMac = await store.hmacSha256Sign(utf8ToBytes("binary_secret"), "m", "stripe");
+      expect(await store.hmacSha256Verify("binary_secret", "m", bytesMac, "stripe")).toBe(true);
+
+      // Global cache failure eviction path (module-level functions)
+      await expect(rsaSignSha256("not-valid-global-key", "msg", "alipay")).rejects.toMatchObject({
+        code: "validation",
+      });
+      await expect(rsaSignSha256("not-valid-global-key", "msg", "alipay")).rejects.toMatchObject({
+        code: "validation",
+      });
+    } finally {
+      spy.mockRestore();
     }
   });
 });

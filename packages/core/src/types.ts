@@ -5,6 +5,70 @@ export type PaymentIntentType = "one_time" | "subscription";
 
 export type BillingInterval = "day" | "week" | "month" | "year";
 
+/** Stripe-specific checkout escape-hatch options (whitelisted subset of `checkout.sessions.create` params). */
+export interface StripeCheckoutOptions {
+  /** Days of free trial for subscription checkouts (`subscription_data[trial_period_days]`). */
+  trialDays?: number;
+  /** Allow customer-entered promotion codes on Stripe Checkout. */
+  allowPromotionCodes?: boolean;
+  /** Enable Stripe Tax automatic calculation on the Checkout Session (`automatic_tax[enabled]`). */
+  automaticTax?: boolean;
+  /** Checkout UI locale (e.g. `"auto"`, `"en"`, `"zh"`). */
+  locale?: string;
+  /** Overrides `StripeProviderConfig.integrationIdentifier` for this checkout. */
+  integrationIdentifier?: string;
+}
+
+/** Creem-specific checkout escape-hatch options. */
+export interface CreemCheckoutOptions {
+  /** Optional Creem discount code applied to the checkout. */
+  discountCode?: string;
+}
+
+/** Alipay-specific checkout escape-hatch options. */
+export interface AlipayCheckoutOptions {
+  /**
+   * Redirect target for `mode: "redirect"`: `"page"` (`alipay.trade.page.pay`) or `"wap"`
+   * (`alipay.trade.wap.pay`). Overrides `AlipayProviderConfig.redirectTarget`.
+   */
+  target?: "page" | "wap";
+  /** Comma-separated Alipay `disable_pay_channels` value (e.g. `"credit_group,debit_card"`). */
+  disablePayChannels?: string;
+}
+
+/** WeChat Pay H5 `h5_info` scene descriptor (`type`, `wap_url`, `wap_name`, etc.). */
+export interface WechatH5Info {
+  /** Scene type, e.g. `"Wap"`, `"iOS"`, `"Android"`. */
+  type: string;
+  /** Website URL (required for `type: "Wap"`). */
+  wapUrl?: string;
+  /** Website name (required for `type: "Wap"`). */
+  wapName?: string;
+  /** App name (for `iOS` / `Android`). */
+  appName?: string;
+  /** App URL (for `iOS` / `Android`). */
+  appUrl?: string;
+  /** Android package name. */
+  packageName?: string;
+}
+
+/** WeChat Pay-specific checkout escape-hatch options. */
+export interface WechatCheckoutOptions {
+  /** Custom `h5_info` payload for H5 mode (defaults to `{ type: "Wap" }`). */
+  h5Info?: WechatH5Info;
+}
+
+/**
+ * Typed provider-specific escape hatch. Only options for the provider being called are accepted;
+ * unknown keys or options targeting a different provider are rejected with `PaymentError("validation")`.
+ */
+export interface ProviderOptions {
+  stripe?: StripeCheckoutOptions;
+  creem?: CreemCheckoutOptions;
+  alipay?: AlipayCheckoutOptions;
+  wechat?: WechatCheckoutOptions;
+}
+
 export interface CreateCheckoutInput {
   /** Merchant-side unique order ID (used for downstream reconciliation & idempotency). */
   orderId: string;
@@ -30,6 +94,8 @@ export interface CreateCheckoutInput {
   productId?: string;
   /** Recurring interval when `paymentType === "subscription"`. */
   interval?: BillingInterval;
+  /** Number of line items / seats / units (positive integer, defaults to `1`). */
+  quantity?: number;
   /** Redirect URL after successful payment (required for Stripe redirect checkout; optional for others). */
   successUrl?: string;
   /** Redirect URL when customer cancels checkout. */
@@ -47,6 +113,10 @@ export interface CreateCheckoutInput {
   expiresAt?: string | Date;
   /** Key-value string metadata echoed back in webhooks and order queries where supported. */
   metadata?: Record<string, string>;
+  /** Optional caller-provided idempotency key override (Stripe; max 255 UTF-8 bytes). */
+  idempotencyKey?: string;
+  /** Typed provider-specific escape-hatch options. */
+  providerOptions?: ProviderOptions;
 }
 
 export interface CheckoutSession {
@@ -54,8 +124,8 @@ export interface CheckoutSession {
   orderId: string;
   /**
    * Upstream checkout or order identifier when created synchronously (e.g. Stripe `cs_...`,
-   * Creem `chk_...`). Undefined for channels like Alipay / WeChat Pay that only issue an
-   * upstream transaction ID (`trade_no` / `transaction_id`) after payment settlement.
+   * Creem `chk_...`, WeChat H5 `prepay_id`). Undefined for channels like Alipay / WeChat Pay QR
+   * that only issue an upstream transaction ID (`trade_no` / `transaction_id`) after settlement.
    */
   providerOrderId?: string;
   mode: CheckoutMode;
@@ -63,9 +133,20 @@ export interface CheckoutSession {
   qrCodeUrl?: string;
   clientParams?: Record<string, unknown>;
   expiresAt?: string;
+  /** Upstream request ID when exposed by the provider response headers. */
+  requestId?: string;
   raw: unknown;
 }
 
+/**
+ * Normalized order status.
+ *
+ * WeChat Pay note: WeChat's `trade_state === "REFUND"` (transferred to refund) is mapped to
+ * `"refunded"` for compatibility, but WeChat sets `REFUND` for BOTH partial and full refunds and
+ * its query API does not return cumulative refunded amounts. Do not assume a full refund from
+ * `status === "refunded"` alone — reconcile via your local refund ledger, `getRefund()`, and
+ * refund webhooks.
+ */
 export type OrderStatus =
   "pending" | "succeeded" | "failed" | "closed" | "refunded" | "partially_refunded";
 
@@ -84,19 +165,23 @@ export interface PaymentOrder {
    * Cumulative refunded amount in integer minor units when exposed by the provider's order query
    * endpoint (e.g. Stripe, MockProvider). Undefined on channels whose order query API does not
    * report cumulative refund totals (e.g. Alipay, WeChat Pay — use `getRefund()` to reconcile
-   * individual refunds).
+   * individual refunds). For WeChat Pay, `status === "refunded"` can mean a partial refund.
    */
   refundedAmount?: number;
   paidAt?: string;
   customerId?: string;
   subscriptionId?: string;
   metadata: Record<string, string>;
+  /** Upstream request ID when exposed by the provider response headers. */
+  requestId?: string;
   raw: unknown;
 }
 
 export interface CloseOrderInput {
   orderId?: string;
   providerOrderId?: string;
+  /** Optional caller-provided idempotency key override (Stripe; max 255 UTF-8 bytes). */
+  idempotencyKey?: string;
 }
 
 export interface CloseOrderResult {
@@ -104,6 +189,8 @@ export interface CloseOrderResult {
   orderId?: string;
   providerOrderId?: string;
   closed: boolean;
+  /** Upstream request ID when exposed by the provider response headers. */
+  requestId?: string;
   raw: unknown;
 }
 
@@ -121,6 +208,8 @@ export interface RefundInput {
   reason?: string;
   notifyUrl?: string;
   metadata?: Record<string, string>;
+  /** Optional caller-provided idempotency key override (Stripe; max 255 UTF-8 bytes). */
+  idempotencyKey?: string;
 }
 
 export interface GetRefundInput {
@@ -142,6 +231,8 @@ export interface RefundResult {
   providerOrderId?: string;
   status: RefundStatus;
   money: Money;
+  /** Upstream request ID when exposed by the provider response headers. */
+  requestId?: string;
   raw: unknown;
 }
 
@@ -160,6 +251,8 @@ export interface CancelSubscriptionInput {
    * Defaults to `false` (immediate cancellation where supported).
    */
   cancelAtPeriodEnd?: boolean;
+  /** Optional caller-provided idempotency key override (Stripe; max 255 UTF-8 bytes). */
+  idempotencyKey?: string;
 }
 
 export interface Subscription {
@@ -178,6 +271,8 @@ export interface Subscription {
   interval?: BillingInterval;
   intervalCount?: number;
   metadata: Record<string, string>;
+  /** Upstream request ID when exposed by the provider response headers. */
+  requestId?: string;
   raw: unknown;
 }
 
@@ -185,11 +280,15 @@ export interface CreatePortalSessionInput {
   customerId: string;
   /** Return URL after exiting the portal (required by Stripe; ignored by Creem). */
   returnUrl?: string;
+  /** Optional caller-provided idempotency key override (Stripe; max 255 UTF-8 bytes). */
+  idempotencyKey?: string;
 }
 
 export interface PortalSession {
   provider: string;
   url: string;
+  /** Upstream request ID when exposed by the provider response headers. */
+  requestId?: string;
   raw: unknown;
 }
 
@@ -206,6 +305,9 @@ export type WebhookEventType =
   | "payment.closed"
   | "refund.succeeded"
   | "refund.failed"
+  | "dispute.created"
+  | "dispute.closed"
+  | "fraud.warning"
   | "subscription.active"
   | "subscription.updated"
   | "subscription.canceled";
