@@ -1,6 +1,6 @@
 {
   "name": "paykeel",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Edge-native, zero-Node-dependency unified payment SDK for Stripe, Creem, Alipay V3, and WeChat Pay V3.",
   "license": "MIT",
   "author": "Paykeel Contributors",

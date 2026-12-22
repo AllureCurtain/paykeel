@@ -1,6 +1,6 @@
 {
   "name": "@paykeel/provider-wechat",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Edge-native WeChat Pay APIv3 provider for Paykeel using pure Web Standard fetch and WebCrypto (RSA-SHA256 + AES-256-GCM).",
   "license": "MIT",
   "author": "Paykeel Contributors",

@@ -1,6 +1,6 @@
 {
   "name": "@paykeel/provider-creem",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Edge-native Creem provider for Paykeel using pure Web Standard fetch and WebCrypto.",
   "license": "MIT",
   "author": "Paykeel Contributors",

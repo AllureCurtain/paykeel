@@ -1,6 +1,6 @@
 {
   "name": "@paykeel/core",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Edge-native core contracts, error model, and WebCrypto internals for Paykeel.",
   "license": "MIT",
   "author": "Paykeel Contributors",

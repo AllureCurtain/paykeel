@@ -1,6 +1,6 @@
 {
   "name": "@paykeel/provider-alipay",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Edge-native Alipay OpenAPI V3 provider for Paykeel using pure Web Standard fetch and WebCrypto RSA2.",
   "license": "MIT",
   "author": "Paykeel Contributors",

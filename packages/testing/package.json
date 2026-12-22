@@ -1,6 +1,6 @@
 {
   "name": "@paykeel/testing",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Offline MockProvider and signed WebCrypto webhook helpers for testing Paykeel integrations.",
   "license": "MIT",
   "author": "Paykeel Contributors",

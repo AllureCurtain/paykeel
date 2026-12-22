@@ -1,6 +1,6 @@
 {
   "name": "@paykeel/adapters",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Zero-dependency Web Standard, Hono, TanStack Start, and Next.js webhook adapters for Paykeel.",
   "license": "MIT",
   "author": "Paykeel Contributors",
