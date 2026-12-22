@@ -13,6 +13,12 @@ export interface StripeCheckoutOptions {
   allowPromotionCodes?: boolean;
   /** Enable Stripe Tax automatic calculation on the Checkout Session (`automatic_tax[enabled]`). */
   automaticTax?: boolean;
+  /**
+   * Enable automatic Stripe PDF invoice creation (`invoice_creation[enabled]`) for one-time
+   * (`paymentType: "one_time"`) checkouts. Not supported on subscription checkouts (where Stripe
+   * generates invoices natively).
+   */
+  invoiceCreation?: boolean;
   /** Checkout UI locale (e.g. `"auto"`, `"en"`, `"zh"`). */
   locale?: string;
   /** Overrides `StripeProviderConfig.integrationIdentifier` for this checkout. */

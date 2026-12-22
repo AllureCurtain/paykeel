@@ -6,12 +6,12 @@ Paykeel (`paykeel`) is an MIT-licensed, edge-native, zero-Node-dependency TypeSc
 
 Always import only the subpaths required by the target application:
 
-- `paykeel` / `paykeel/core`: `createPaymentClient`, `PaymentError` (`requestId`, `toJSON()` excluding `raw`), `isPaymentError`, `normalizeMoney`, `assertMinorUnitAmount`, `CURRENCY_EXPONENTS`, `getCurrencyExponent`, `extractRequestId`, `edgeFetchRaw`, unified TypeScript types (including `providerOptions`, `quantity`, `requestId` on results).
+- `paykeel` / `paykeel/core`: `createPaymentClient`, `createPaymentRouter`, `PaymentError` (`requestId`, `toJSON()` excluding `raw`), `isPaymentError`, `normalizeMoney`, `assertMinorUnitAmount`, `CURRENCY_EXPONENTS`, `getCurrencyExponent`, `extractRequestId`, `edgeFetchRaw`, unified TypeScript types (including `providerOptions`, `quantity`, `requestId` on results, `PaymentRouter`).
 - `paykeel/stripe`: `createStripeProvider`, `STRIPE_CAPABILITIES`
 - `paykeel/creem`: `createCreemProvider`, `CREEM_CAPABILITIES`
 - `paykeel/alipay`: `createAlipayProvider`, `ALIPAY_CAPABILITIES`, `fenToYuan`, `yuanToFen`, `formatAlipayCstTimestamp`
 - `paykeel/wechat`: `createWechatPayProvider`, `WECHATPAY_CAPABILITIES`
-- `paykeel/adapters`: `createWebhookHandler`, `createHonoWebhookHandler`, `createTanStackWebhookHandler`, `createNextWebhookHandler`
+- `paykeel/adapters`: `createWebhookHandler`, `createHonoWebhookHandler`, `createTanStackWebhookHandler`, `createNextWebhookHandler`, `createWebhookRouter`, `createHonoWebhookRouter`, `createTanStackWebhookRouter`, `createNextWebhookRouter`
 - `paykeel/testing`: `MockProvider`, `signMockWebhook`, `createMockWebhookRequest` (supports normalized risk events `dispute.created`, `dispute.closed`, `fraud.warning`)
 
 > **Strict Boundary:** Never import `@paykeel/core/internal` in application code. WebCrypto primitives are internal to `@paykeel/*` packages.
@@ -29,7 +29,8 @@ When integrating or extending Paykeel, NEVER violate these invariants:
 ### Provider Extensions, Quantity & Tracing
 
 - **`quantity?: number`** (positive safe integer, default `1`): mapped to Stripe line-item `quantity` and Creem `units`; Alipay and WeChat reject `quantity > 1` with `validation` (put the total in `money.amount`).
-- **Typed `providerOptions`** (whitelisted, unknown keys or other-provider keys fail with `validation`): `stripe` (`trialDays`, `allowPromotionCodes`, `automaticTax`, `locale`, `integrationIdentifier`), `creem` (`discountCode`), `alipay` (`target`, `disablePayChannels`; deprecated `metadata.alipay_target` still accepted but stripped from `passback_params`), `wechat` (`h5Info`, H5 mode only).
+- **Typed `providerOptions`** (whitelisted, unknown keys or other-provider keys fail with `validation`): `stripe` (`trialDays`, `allowPromotionCodes`, `automaticTax`, `invoiceCreation`, `locale`, `integrationIdentifier`), `creem` (`discountCode`), `alipay` (`target`, `disablePayChannels`; deprecated `metadata.alipay_target` still accepted but stripped from `passback_params`), `wechat` (`h5Info`, H5 mode only).
+- **Zero-downtime secret & public key rotation:** `StripeProviderConfig.webhookSecret`, `CreemProviderConfig.webhookSecret`, `AlipayProviderConfig.alipayPublicKey`, and `MockProviderOptions.webhookSecret` accept `string | readonly string[]` (`[currentKey, previousKey]`); WeChat Pay supports `additionalPublicKeys`.
 - **`requestId`:** result objects and `PaymentError` preserve upstream request/trace IDs (`Stripe-Request-Id`, `Wechatpay-Request-Id`, `Alipay-Trace-Id`, `Request-Id`, `X-Request-Id`). `PaymentError.toJSON()` omits `raw`, so `JSON.stringify(err)` is log-safe; read `err.raw` explicitly when debugging.
 - **Provider-specific caveats:** WeChat `trade_state: "REFUND"` (mapped to status `"refunded"`) includes **partial** refunds and `refundedAmount` is always `undefined`; reconcile exact refunds via local ledger + `getRefund()` + refund webhooks. Alipay `fund_change: "N"` is `pending` unless `gmt_refund_pay` is present; `webhookToleranceSeconds` defaults to `0`. Creem unknown API key prefixes without explicit `mode` throw `validation`; `getOrder` rejects `ord_...`; pending orders may return placeholder `{ amount: 0, currency: "USD" }` (never use for accounting); `webhookToleranceSeconds` defaults to `0`. Stripe uses API version `2026-11-18.endive`, supports `basil+` invoice payment paths and `cs_`/`in_` order/refund resolution, and prefers restricted `rk_*` keys + Stripe Sandboxes; when enabling `automaticTax`, configure Stripe Tax registrations first or tax is silently `$0`.
 

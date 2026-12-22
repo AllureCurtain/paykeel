@@ -3,9 +3,13 @@ import { attachProviderMaxWebhookBodyBytes } from "@paykeel/core/internal";
 import { describe, expect, it, vi } from "vitest";
 import {
   createHonoWebhookHandler,
+  createHonoWebhookRouter,
   createNextWebhookHandler,
+  createNextWebhookRouter,
   createTanStackWebhookHandler,
+  createTanStackWebhookRouter,
   createWebhookHandler,
+  createWebhookRouter,
 } from "../src/index.js";
 
 const LOCAL_URL = "http://localhost:8787/webhooks/test";
@@ -519,5 +523,172 @@ describe("@paykeel/adapters", () => {
     expect(
       (await throwingIgnored(new Request(LOCAL_URL, { method: "POST", body: "{}" }))).status,
     ).toBe(200);
+  });
+
+  it("dispatches dynamic multi-provider webhook routes across Web Standard, Hono, TanStack Start, and Next.js App Router", async () => {
+    expect(() =>
+      createWebhookRouter({
+        providers: {},
+        onEvent: vi.fn(),
+      }),
+    ).toThrowError(expect.objectContaining({ code: "validation" }));
+    expect(() =>
+      createWebhookRouter({
+        providers: null as unknown as Record<
+          string,
+          { name: string; verifyAndParseWebhook: () => Promise<NormalizedWebhookEvent> }
+        >,
+        onEvent: vi.fn(),
+      }),
+    ).toThrowError(expect.objectContaining({ code: "validation" }));
+    expect(() =>
+      createWebhookRouter({
+        providers: {
+          "   ": { name: "stripe", verifyAndParseWebhook: async () => makeEvent("stripe") },
+        },
+        onEvent: vi.fn(),
+      }),
+    ).toThrowError(expect.objectContaining({ code: "validation" }));
+
+    const seen: string[] = [];
+    const providers = {
+      stripe: {
+        name: "stripe",
+        verifyAndParseWebhook: async () => makeEvent("stripe"),
+      },
+      alipay: {
+        name: "alipay",
+        verifyAndParseWebhook: async () => makeEvent("alipay"),
+      },
+      wechat: {
+        name: "wechat",
+        verifyAndParseWebhook: async () => makeEvent("wechat"),
+      },
+    };
+
+    // Accepts both `{ providers }` router container and plain record map
+    const router = createWebhookRouter({
+      providers: { providers },
+      onEvent: async (evt, _req, key) => {
+        seen.push(`${key}:${evt.provider}`);
+      },
+    });
+
+    // Preserves native ACKs per gateway via trailing URL segment
+    const alipayRes = await router(
+      new Request("http://localhost:8787/webhooks/alipay", { method: "POST", body: "a=1" }),
+    );
+    expect(alipayRes.status).toBe(200);
+    expect(await alipayRes.text()).toBe("success");
+
+    const wechatRes = await router(
+      new Request("http://localhost:8787/webhooks/wechat", { method: "POST", body: "{}" }),
+    );
+    expect(wechatRes.status).toBe(200);
+    expect(await wechatRes.json()).toEqual({ code: "SUCCESS", message: "OK" });
+
+    // Non-POST returns 405 on both matched and unmatched routes
+    const getUnknownRes = await router(
+      new Request("http://localhost:8787/webhooks/unknown", { method: "GET" }),
+    );
+    expect(getUnknownRes.status).toBe(405);
+
+    // Root path (no provider segment) or unknown provider segment -> 404 not_found
+    const rootRes = await router(new Request("http://localhost:8787/", { method: "POST" }));
+    expect(rootRes.status).toBe(404);
+    expect(await rootRes.json()).toEqual({
+      received: false,
+      code: "not_found",
+      message: "Unknown webhook provider.",
+    });
+
+    const missingRes = await router(
+      new Request("http://localhost:8787/webhooks/perpay", { method: "POST", body: "{}" }),
+    );
+    expect(missingRes.status).toBe(404);
+    expect(await missingRes.json()).toEqual({
+      received: false,
+      code: "not_found",
+      message: "Unknown webhook provider.",
+    });
+
+    // Custom errorResponse + throwing onError on unknown provider route
+    const onErrorSpy = vi.fn(() => {
+      throw new Error("sentry down");
+    });
+    const customRouter = createWebhookRouter({
+      providers,
+      onEvent: vi.fn(),
+      onError: onErrorSpy,
+      errorResponse: (_err, status, key) =>
+        new Response(`custom:${status}:${key ?? ""}`, { status }),
+    });
+    const custom404 = await customRouter(
+      new Request("http://localhost:8787/webhooks/missing", { method: "POST", body: "{}" }),
+    );
+    expect(custom404.status).toBe(404);
+    expect(await custom404.text()).toBe("custom:404:missing");
+    expect(onErrorSpy).toHaveBeenCalledTimes(1);
+
+    // Hono dynamic route wrapper (prefers req.param("provider" | "channel"), falls back to URL tail)
+    const honoDefault = createHonoWebhookRouter({
+      providers,
+      onEvent: async (evt) => {
+        seen.push(`hono:${evt.provider}`);
+      },
+    });
+    const honoRes = await honoDefault({
+      req: {
+        raw: new Request(LOCAL_URL, { method: "POST", body: "{}" }),
+        param: (name: string) => (name === "provider" ? "stripe" : undefined),
+      },
+    });
+    expect(honoRes.status).toBe(200);
+    expect(await honoRes.json()).toEqual({ received: true });
+
+    const honoUnknownParam = await honoDefault({
+      req: {
+        raw: new Request(LOCAL_URL, { method: "POST", body: "{}" }),
+        param: () => undefined,
+      },
+    });
+    expect(honoUnknownParam.status).toBe(404);
+
+    // TanStack Start dynamic route wrapper
+    const tanstackRouter = createTanStackWebhookRouter({
+      providers,
+      onEvent: async (evt) => {
+        seen.push(`tanstack:${evt.provider}`);
+      },
+    });
+    const tanstackRes = await tanstackRouter({
+      request: new Request("http://localhost:8787/api/webhooks/alipay", {
+        method: "POST",
+        body: "a=1",
+      }),
+    });
+    expect(tanstackRes.status).toBe(200);
+    expect(await tanstackRes.text()).toBe("success");
+
+    // Next.js App Router dynamic route wrapper
+    const nextRouter = createNextWebhookRouter({
+      providers,
+      onEvent: async (evt) => {
+        seen.push(`next:${evt.provider}`);
+      },
+    });
+    const nextRes = await nextRouter(
+      new Request("http://localhost:8787/api/webhooks/wechat", { method: "POST", body: "{}" }),
+    );
+    expect(nextRes.status).toBe(200);
+    expect(await nextRes.json()).toEqual({ code: "SUCCESS", message: "OK" });
+
+    expect(seen).toEqual([
+      "alipay:alipay",
+      "wechat:wechat",
+      "hono:stripe",
+      "tanstack:alipay",
+      "next:wechat",
+    ]);
   });
 });

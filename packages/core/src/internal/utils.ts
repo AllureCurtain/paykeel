@@ -23,6 +23,60 @@ export function trimString(value: unknown): string | undefined {
   return trimmed.length > 0 ? trimmed : undefined;
 }
 
+/**
+ * Normalizes a secret or public-key input accepting either a single non-empty string or a
+ * non-empty array of strings for zero-downtime key rotation. Deduplicates entries while
+ * preserving primary-first ordering (`result[0]` is always the primary active key).
+ */
+export function normalizeSecretList(
+  value: unknown,
+  fieldLabel: string,
+  provider: string,
+): readonly string[] {
+  if (typeof value === "string") {
+    const trimmed = trimString(value);
+    if (!trimmed) {
+      throw new PaymentError({
+        code: "validation",
+        provider,
+        message: `${fieldLabel} is required.`,
+      });
+    }
+    return Object.freeze([trimmed]);
+  }
+  if (Array.isArray(value)) {
+    if (value.length === 0) {
+      throw new PaymentError({
+        code: "validation",
+        provider,
+        message: `${fieldLabel} must contain at least one non-empty value.`,
+      });
+    }
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (let index = 0; index < value.length; index += 1) {
+      const entry = trimString(value[index]);
+      if (!entry) {
+        throw new PaymentError({
+          code: "validation",
+          provider,
+          message: `${fieldLabel}[${index}] must be a non-empty string.`,
+        });
+      }
+      if (!seen.has(entry)) {
+        seen.add(entry);
+        out.push(entry);
+      }
+    }
+    return Object.freeze(out);
+  }
+  throw new PaymentError({
+    code: "validation",
+    provider,
+    message: `${fieldLabel} is required.`,
+  });
+}
+
 export function asNumber(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) ? value : undefined;
 }

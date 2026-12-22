@@ -1352,4 +1352,93 @@ PQvNrbw+IJlaIIu70+1fwUKhpWVxydsFjAEXIfdXQSo=
       alipay.verifyAndParseWebhook({ headers: {}, rawBody: malformedTime }),
     ).rejects.toMatchObject({ code: "signature_invalid", provider: "alipay" });
   });
+
+  it("supports zero-downtime alipayPublicKey rotation across synchronous V3 responses and async RSA2 webhooks", async () => {
+    const appKeys = await generateRsa2048PemPair();
+    const currentPlatformKeys = await generateRsa2048PemPair();
+    const previousPlatformKeys = await generateRsa2048PemPair();
+    const untrustedKeys = await generateRsa2048PemPair();
+
+    expect(() =>
+      createAlipayProvider({
+        appId: APP_ID,
+        privateKey: appKeys.privateKeyPem,
+        alipayPublicKey: [],
+      }),
+    ).toThrowError(expect.objectContaining({ code: "validation", provider: "alipay" }));
+
+    let responseKeyToUse = previousPlatformKeys.privateKeyPem;
+    const alipay = createAlipayProvider({
+      appId: APP_ID,
+      privateKey: appKeys.privateKeyPem,
+      alipayPublicKey: [currentPlatformKeys.publicKeyPem, previousPlatformKeys.publicKeyPem],
+      requireResponseSignature: true,
+      now: () => FIXED_NOW_MS,
+      nonce: () => FIXED_NONCE,
+      fetch: async () =>
+        signedJsonResponse(
+          {
+            out_trade_no: "ord_rot_1",
+            trade_no: "2026_rot_1",
+            trade_status: "TRADE_SUCCESS",
+            total_amount: "12.00",
+          },
+          responseKeyToUse,
+        ),
+    });
+
+    // Synchronous response signed with previous platform key passes verification
+    const fromPrevResp = await alipay.getOrder({ orderId: "ord_rot_1" });
+    expect(fromPrevResp.status).toBe("succeeded");
+
+    // Synchronous response signed with current platform key passes verification
+    responseKeyToUse = currentPlatformKeys.privateKeyPem;
+    const fromCurrResp = await alipay.getOrder({ orderId: "ord_rot_1" });
+    expect(fromCurrResp.status).toBe("succeeded");
+
+    // Synchronous response signed with untrusted key fails with signature_invalid
+    responseKeyToUse = untrustedKeys.privateKeyPem;
+    await expect(alipay.getOrder({ orderId: "ord_rot_1" })).rejects.toMatchObject({
+      code: "signature_invalid",
+      provider: "alipay",
+    });
+
+    async function buildWebhookBody(signingPrivateKey: string): Promise<string> {
+      const params: Record<string, string> = {
+        app_id: APP_ID,
+        notify_id: "n_rot_1",
+        out_trade_no: "ord_rot_1",
+        trade_no: "2026_rot_1",
+        trade_status: "TRADE_SUCCESS",
+        total_amount: "12.00",
+        sign_type: "RSA2",
+      };
+      const canonical = Object.entries(params)
+        .filter(([k, v]) => k !== "sign_type" && v.length > 0)
+        .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+        .map(([k, v]) => `${k}=${v}`)
+        .join("&");
+      const sign = await rsaSignSha256(signingPrivateKey, canonical);
+      return new URLSearchParams({ ...params, sign }).toString();
+    }
+
+    const currEvt = await alipay.verifyAndParseWebhook({
+      headers: {},
+      rawBody: await buildWebhookBody(currentPlatformKeys.privateKeyPem),
+    });
+    expect(currEvt.orderId).toBe("ord_rot_1");
+
+    const prevEvt = await alipay.verifyAndParseWebhook({
+      headers: {},
+      rawBody: await buildWebhookBody(previousPlatformKeys.privateKeyPem),
+    });
+    expect(prevEvt.orderId).toBe("ord_rot_1");
+
+    await expect(
+      alipay.verifyAndParseWebhook({
+        headers: {},
+        rawBody: await buildWebhookBody(untrustedKeys.privateKeyPem),
+      }),
+    ).rejects.toMatchObject({ code: "signature_invalid", provider: "alipay" });
+  });
 });

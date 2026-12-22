@@ -33,6 +33,7 @@ import {
   hexToBytes,
   hmacSha256Verify,
   normalizeMetadata,
+  normalizeSecretList,
   trimString,
   utf8ToBytes,
   validateBillingInterval,
@@ -59,7 +60,11 @@ export type MockInterceptableMethod =
 
 export interface MockProviderOptions {
   name?: string;
-  webhookSecret?: string;
+  /**
+   * Webhook signing secret, or a non-empty list of secrets (`[currentSecret, previousSecret]`)
+   * for testing zero-downtime secret rotation.
+   */
+  webhookSecret?: string | readonly string[];
   /** Maximum allowed clock skew in seconds for webhook replay protection. Defaults to 300s (5m). */
   webhookToleranceSeconds?: number;
   /** Maximum allowed raw webhook payload size in bytes (`0` disables limit). Defaults to `1048576` (1 MiB). */
@@ -124,7 +129,7 @@ export class MockProvider implements PaymentProvider {
   readonly name: string;
   readonly capabilities: Readonly<ProviderCapabilities>;
 
-  private readonly webhookSecret: string;
+  private readonly webhookSecrets: readonly string[];
   private readonly webhookToleranceSeconds: number;
   private readonly maxWebhookBodyBytes: number;
   private readonly now: () => number;
@@ -153,17 +158,13 @@ export class MockProvider implements PaymentProvider {
     }
 
     if (options.webhookSecret !== undefined) {
-      const trimmedSecret = trimString(options.webhookSecret);
-      if (!trimmedSecret) {
-        throw new PaymentError({
-          code: "validation",
-          provider: this.name,
-          message: "MockProvider webhookSecret must be a non-empty string when provided.",
-        });
-      }
-      this.webhookSecret = trimmedSecret;
+      this.webhookSecrets = normalizeSecretList(
+        options.webhookSecret,
+        "MockProvider webhookSecret",
+        this.name,
+      );
     } else {
-      this.webhookSecret = DEFAULT_MOCK_WEBHOOK_SECRET;
+      this.webhookSecrets = Object.freeze([DEFAULT_MOCK_WEBHOOK_SECRET]);
     }
 
     this.webhookToleranceSeconds = validateWebhookToleranceSeconds(
@@ -673,7 +674,13 @@ export class MockProvider implements PaymentProvider {
     }
     const signedPayload = concatBytes(utf8ToBytes(`${timestamp}.`), rawBytes);
 
-    const valid = await hmacSha256Verify(this.webhookSecret, signedPayload, expectedMac, this.name);
+    let valid = false;
+    for (const secret of this.webhookSecrets) {
+      if (await hmacSha256Verify(secret, signedPayload, expectedMac, this.name)) {
+        valid = true;
+        break;
+      }
+    }
     if (!valid) {
       throw new PaymentError({
         code: "signature_invalid",
@@ -920,10 +927,12 @@ export class MockProvider implements PaymentProvider {
 
   /**
    * Convenience test helper: builds a signed Web Standard `Request` using this instance's
-   * configured `webhookSecret` and clock.
+   * configured primary `webhookSecret` (or an explicit `options.secret` override for rotation tests)
+   * and clock.
    */
   async createSignedWebhookRequest(
     event: Partial<NormalizedWebhookEvent> & { type: WebhookEventType },
+    options?: { secret?: string; url?: string },
   ): Promise<Request> {
     const timestampSeconds = Math.floor(this.now() / 1000);
     const fullEvent: NormalizedWebhookEvent = {
@@ -949,7 +958,8 @@ export class MockProvider implements PaymentProvider {
 
     return createMockWebhookRequest({
       event: fullEvent,
-      secret: this.webhookSecret,
+      secret: options?.secret ?? this.webhookSecrets[0]!,
+      url: options?.url ?? `https://example.test/api/webhooks/pay/${encodeURIComponent(this.name)}`,
       timestampSeconds,
     });
   }

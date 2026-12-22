@@ -8,7 +8,7 @@
 
 1. **`appId`**：网页/移动应用或沙箱应用的 `APPID`（Webhook 验签后**强制要求**回调参数中的 `app_id` 存在且与此值一致，防止跨租户重放）。
 2. **`privateKey`**：使用支付宝开放平台密钥工具生成的 **RSA2（2048 位）应用私钥**。Paykeel 同时支持 PKCS#8（`BEGIN PRIVATE KEY`）、PKCS#1（`BEGIN RSA PRIVATE KEY`）以及支付宝工具导出的**纯单行裸 Base64 字符串**，无需手动执行 `openssl` 格式转换。
-3. **`alipayPublicKey`**：在开放平台上传「应用公钥」后，平台生成的 **支付宝公钥**（注意：不是你自己的应用公钥！）。支持 SPKI PEM、PKCS#1 PEM、**X.509 证书 PEM（`-----BEGIN CERTIFICATE-----`）** 以及纯单行裸 Base64。
+3. **`alipayPublicKey`**：在开放平台上传「应用公钥」后，平台生成的 **支付宝公钥**（注意：不是你自己的应用公钥！）。支持 SPKI PEM、PKCS#1 PEM、**X.509 证书 PEM（`-----BEGIN CERTIFICATE-----`）** 以及纯单行裸 Base64；同时支持传入字符串数组 `[currentPublicKey, previousPublicKey]`，在同步 V3 响应验签与异步回调验签中平滑完成零停机公钥轮换。
 4. **`sellerId`**（可选，生产强烈建议）：商户 PID（如 `2088...`）。配置后，异步回调**强制要求** `seller_id` 存在且匹配。
 
 > **模式边界（仅支持普通公钥模式）：** 当前 SDK 仅实现支付宝 OpenAPI V3 的**普通公钥模式**，**不支持**公钥证书模式（即不需要也不接受 `app_cert_sn` / `alipay_root_cert_sn` / 证书链验签）。若未来需要支付宝公钥证书模式，计划以独立可选子包（基于 `@peculiar/x509` 的 `@paykeel/x509`）提供，而不是塞入核心零依赖包。

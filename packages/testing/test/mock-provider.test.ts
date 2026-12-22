@@ -604,5 +604,32 @@ describe("@paykeel/testing — MockProvider & signed webhook suite", () => {
         metadata: "not-object" as unknown as Record<string, string>,
       }),
     ).rejects.toMatchObject({ code: "validation" });
+
+    // Supports zero-downtime webhookSecret array rotation
+    expect(() => new MockProvider({ webhookSecret: [] })).toThrowError(
+      expect.objectContaining({ code: "validation" }),
+    );
+    const rotating = new MockProvider({
+      webhookSecret: ["whsec_mock_current", "whsec_mock_previous"],
+      now: () => baseMs,
+    });
+    await rotating.createCheckout({
+      orderId: "ord_rot_mock",
+      money: { amount: 500, currency: "USD" },
+      subject: "Rotating",
+    });
+    const rotEvt = rotating.completeOrder("ord_rot_mock");
+    const signedWithPrimary = await rotating.createSignedWebhookRequest(rotEvt);
+    const signedWithPrevious = await rotating.createSignedWebhookRequest(rotEvt, {
+      secret: "whsec_mock_previous",
+    });
+    const signedWithUntrusted = await rotating.createSignedWebhookRequest(rotEvt, {
+      secret: "whsec_mock_untrusted",
+    });
+    expect((await rotating.verifyAndParseWebhook(signedWithPrimary)).orderId).toBe("ord_rot_mock");
+    expect((await rotating.verifyAndParseWebhook(signedWithPrevious)).orderId).toBe("ord_rot_mock");
+    await expect(rotating.verifyAndParseWebhook(signedWithUntrusted)).rejects.toMatchObject({
+      code: "signature_invalid",
+    });
   });
 });

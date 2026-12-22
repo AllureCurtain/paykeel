@@ -73,7 +73,7 @@ function resolveCreemWebhookType(
 }
 
 export interface VerifyCreemWebhookContext {
-  webhookSecret: string;
+  webhookSecrets: readonly string[];
   expectedMode: CreemMode;
   maxWebhookBodyBytes?: number;
   nowFn: () => number;
@@ -115,14 +115,16 @@ export async function verifyAndParseCreemWebhook(
       cause,
     });
   }
-  const valid = ctx.cryptoStore
-    ? await ctx.cryptoStore.hmacSha256Verify(
-        ctx.webhookSecret,
-        rawBytes,
-        sigBytes,
-        CREEM_PROVIDER_NAME,
-      )
-    : await hmacSha256Verify(ctx.webhookSecret, rawBytes, sigBytes, CREEM_PROVIDER_NAME);
+  let valid = false;
+  for (const secret of ctx.webhookSecrets) {
+    const matched = ctx.cryptoStore
+      ? await ctx.cryptoStore.hmacSha256Verify(secret, rawBytes, sigBytes, CREEM_PROVIDER_NAME)
+      : await hmacSha256Verify(secret, rawBytes, sigBytes, CREEM_PROVIDER_NAME);
+    if (matched) {
+      valid = true;
+      break;
+    }
+  }
   if (!valid) {
     throw new PaymentError({
       code: "signature_invalid",

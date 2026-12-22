@@ -15,7 +15,6 @@ export {
   type PaymentErrorInit,
   type SerializedPaymentError,
 } from "./errors.js";
-
 export {
   DEFAULT_MAX_RESPONSE_BYTES,
   type EdgeFetchOptions,
@@ -27,7 +26,6 @@ export {
   type HttpOperationKind,
   mapHttpStatusToErrorCode,
 } from "./http.js";
-
 export {
   type AssertAmountOptions,
   assertMinorUnitAmount,
@@ -37,6 +35,12 @@ export {
   normalizeCurrency,
   normalizeMoney,
 } from "./money.js";
+export {
+  createPaymentRouter,
+  type PaymentRouter,
+  type PaymentRouterOptions,
+  type ProviderRouteKey,
+} from "./router.js";
 
 export type {
   AlipayCheckoutOptions,
