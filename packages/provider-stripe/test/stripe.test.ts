@@ -2071,4 +2071,112 @@ describe("@paykeel/provider-stripe", () => {
     });
     expect(refundFailedEvent.type).toBe("refund.failed");
   });
+
+  it("supports providerOptions.stripe.invoiceCreation on one-time checkouts and zero-downtime webhookSecret rotation", async () => {
+    expect(() =>
+      createStripeProvider({
+        apiKey: TEST_KEY,
+        webhookSecret: [],
+      }),
+    ).toThrowError(expect.objectContaining({ code: "validation", provider: "stripe" }));
+
+    const capturedBodies: URLSearchParams[] = [];
+    const fetchMock = vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {
+      capturedBodies.push(init?.body as URLSearchParams);
+      return jsonResponse({
+        id: "cs_inv_1",
+        url: `${LOCAL_BASE}/checkout/cs_inv_1`,
+        livemode: false,
+      });
+    });
+
+    const PRIMARY_SECRET = "whsec_primary_current";
+    const PREVIOUS_SECRET = "whsec_previous_retiring";
+
+    const stripe = createStripeProvider({
+      apiKey: TEST_KEY,
+      webhookSecret: [PRIMARY_SECRET, PREVIOUS_SECRET],
+      fetch: fetchMock,
+      now: () => FIXED_NOW_MS,
+    });
+
+    // One-time checkout with invoiceCreation: true
+    await stripe.createCheckout({
+      orderId: "ord_inv_true",
+      money: { amount: 2500, currency: "USD" },
+      subject: "Credits Pack",
+      successUrl: `${LOCAL_BASE}/ok`,
+      providerOptions: { stripe: { invoiceCreation: true } },
+    });
+    expect(capturedBodies[0]?.get("invoice_creation[enabled]")).toBe("true");
+
+    // One-time checkout with invoiceCreation: false
+    await stripe.createCheckout({
+      orderId: "ord_inv_false",
+      money: { amount: 2500, currency: "USD" },
+      subject: "Credits Pack",
+      successUrl: `${LOCAL_BASE}/ok`,
+      providerOptions: { stripe: { invoiceCreation: false } },
+    });
+    expect(capturedBodies[1]?.get("invoice_creation[enabled]")).toBe("false");
+
+    // Rejects non-boolean invoiceCreation or invoiceCreation on subscription checkouts
+    await expect(
+      stripe.createCheckout({
+        orderId: "ord_inv_bad_type",
+        money: { amount: 2500, currency: "USD" },
+        subject: "Credits Pack",
+        successUrl: `${LOCAL_BASE}/ok`,
+        providerOptions: { stripe: { invoiceCreation: "true" as unknown as boolean } },
+      }),
+    ).rejects.toMatchObject({ code: "validation", provider: "stripe" });
+
+    await expect(
+      stripe.createCheckout({
+        orderId: "ord_inv_sub",
+        productId: "price_sub_1",
+        paymentType: "subscription",
+        successUrl: `${LOCAL_BASE}/ok`,
+        providerOptions: { stripe: { invoiceCreation: true } },
+      }),
+    ).rejects.toMatchObject({ code: "validation", provider: "stripe" });
+
+    // Verifies webhook payloads signed with either primary or previous secret, rejects unknown secret
+    const rawBody = JSON.stringify({
+      id: "evt_rot_1",
+      type: "checkout.session.completed",
+      livemode: false,
+      created: FIXED_NOW_SEC,
+      data: {
+        object: {
+          id: "cs_rot_1",
+          livemode: false,
+          mode: "payment",
+          payment_status: "paid",
+          amount_total: 2500,
+          currency: "usd",
+          client_reference_id: "ord_rot_1",
+        },
+      },
+    });
+
+    const primaryEvt = await stripe.verifyAndParseWebhook({
+      headers: { "stripe-signature": await signStripePayload(PRIMARY_SECRET, rawBody) },
+      rawBody,
+    });
+    expect(primaryEvt.orderId).toBe("ord_rot_1");
+
+    const previousEvt = await stripe.verifyAndParseWebhook({
+      headers: { "stripe-signature": await signStripePayload(PREVIOUS_SECRET, rawBody) },
+      rawBody,
+    });
+    expect(previousEvt.orderId).toBe("ord_rot_1");
+
+    await expect(
+      stripe.verifyAndParseWebhook({
+        headers: { "stripe-signature": await signStripePayload("whsec_untrusted", rawBody) },
+        rawBody,
+      }),
+    ).rejects.toMatchObject({ code: "signature_invalid", provider: "stripe" });
+  });
 });

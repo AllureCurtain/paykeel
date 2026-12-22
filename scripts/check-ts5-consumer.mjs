@@ -21,10 +21,12 @@ const PACKAGE_LINKS = [
 const CONSUMER_TS = `import {
   CURRENCY_EXPONENTS,
   createPaymentClient,
+  createPaymentRouter,
   edgeFetchRaw,
   getCurrencyExponent,
   isPaymentError,
   PaymentError,
+  type PaymentRouter,
   type ProviderOptions,
   type StripeCheckoutOptions,
   type WebhookEventType,
@@ -38,7 +40,13 @@ import { createStripeProvider } from "paykeel/stripe";
 import { createCreemProvider } from "paykeel/creem";
 import { createAlipayProvider, fenToYuan } from "paykeel/alipay";
 import { createWechatPayProvider } from "paykeel/wechat";
-import { createWebhookHandler } from "paykeel/adapters";
+import {
+  createHonoWebhookRouter,
+  createNextWebhookRouter,
+  createTanStackWebhookRouter,
+  createWebhookHandler,
+  createWebhookRouter,
+} from "paykeel/adapters";
 import { MockProvider } from "paykeel/testing";
 import { createStripeProvider as directStripe } from "@paykeel/provider-stripe";
 import { createCreemProvider as directCreem } from "@paykeel/provider-creem";
@@ -52,6 +60,7 @@ const options: ProviderOptions = {
     trialDays: 7,
     allowPromotionCodes: true,
     automaticTax: true,
+    invoiceCreation: false,
     locale: "en",
     integrationIdentifier: "consumer",
   },
@@ -71,18 +80,18 @@ const branded: boolean = isPaymentError(coreError);
 
 const stripeProvider = createStripeProvider({
   apiKey: "sk_test_example",
-  webhookSecret: "whsec_example",
+  webhookSecret: ["whsec_current", "whsec_previous"],
   integrationIdentifier: "consumer_app",
 });
 const creemProvider = createCreemProvider({
   apiKey: "creem_test_example",
-  webhookSecret: "whsec_example",
+  webhookSecret: ["whsec_current", "whsec_previous"],
   webhookToleranceSeconds: 0,
 });
 const alipayProvider = createAlipayProvider({
   appId: "app_id",
   privateKey: "private",
-  alipayPublicKey: "public",
+  alipayPublicKey: ["public_current", "public_previous"],
   webhookToleranceSeconds: 60,
 });
 const wechatProvider = createWechatPayProvider({
@@ -103,14 +112,16 @@ const directFactories = [
 ];
 
 async function run() {
-  const mock = new MockProvider();
+  const mock = new MockProvider({ webhookSecret: ["whsec_1", "whsec_2"] });
   const client = createPaymentClient(mock);
-  const session = await client.createCheckout({
+  const paymentRouter: PaymentRouter<{ stripe: typeof stripeProvider; mock: typeof mock }> =
+    createPaymentRouter({ stripe: stripeProvider, mock }, { defaultProvider: "mock" });
+  const session = await paymentRouter.createCheckout("mock", {
     orderId: "ord_1",
     money: { amount: 100, currency: "JPY" },
     subject: "TypeScript 5 consumer",
     quantity: 2,
-    providerOptions: { stripe: { trialDays: 3 } },
+    providerOptions: { stripe: { invoiceCreation: true } },
   });
   const requestId: string | undefined = session.requestId;
   await edgeFetchRaw({
@@ -128,12 +139,35 @@ async function run() {
       void orderId;
     },
   });
+  const webhookRouter = createWebhookRouter({
+    providers: paymentRouter,
+    onEvent: async () => {},
+  });
+  const honoRouter = createHonoWebhookRouter({
+    providers: paymentRouter,
+    onEvent: async () => {},
+  });
+  const tanstackRouter = createTanStackWebhookRouter({
+    providers: paymentRouter,
+    onEvent: async () => {},
+  });
+  const nextRouter = createNextWebhookRouter({
+    providers: paymentRouter,
+    onEvent: async () => {},
+  });
   const response = await handler(
     new Request("https://example.test/webhook", { method: "POST", body: "{}" }),
+  );
+  const routedResponse = await webhookRouter(
+    new Request("https://example.test/webhooks/mock", { method: "POST", body: "{}" }),
   );
   return [
     requestId,
     response.status,
+    routedResponse.status,
+    honoRouter,
+    tanstackRouter,
+    nextRouter,
     stripeProvider,
     creemProvider,
     alipayProvider,

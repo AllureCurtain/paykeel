@@ -32,11 +32,13 @@ import {
   asString,
   assertAllowedProviderOptionKeys,
   attachProviderMaxWebhookBodyBytes,
+  createCryptoKeyStore,
   getProviderOptionsEntry,
   isRecord,
   type JsonRecord,
   normalizeBaseUrl,
   normalizeMetadata,
+  normalizeSecretList,
   stringOrId,
   toStringRecord,
   trimString,
@@ -76,6 +78,7 @@ const ALLOWED_STRIPE_CHECKOUT_OPTIONS = [
   "trialDays",
   "allowPromotionCodes",
   "automaticTax",
+  "invoiceCreation",
   "locale",
   "integrationIdentifier",
 ] as const;
@@ -116,8 +119,11 @@ export type { StripeMode };
 export interface StripeProviderConfig {
   /** Stripe secret key (`sk_test_...` / `rk_test_...` or `sk_live_...` / `rk_live_...`). */
   apiKey: string;
-  /** Stripe webhook endpoint signing secret (`whsec_...`). */
-  webhookSecret: string;
+  /**
+   * Stripe webhook endpoint signing secret (`whsec_...`), or a non-empty list of secrets
+   * (`[currentSecret, previousSecret]`) for zero-downtime secret rotation.
+   */
+  webhookSecret: string | readonly string[];
   /** Explicit runtime mode. When provided, must match the API key prefix and incoming webhook `livemode`. */
   mode?: StripeMode;
   /** Pinned Stripe-Version header. Defaults to `2026-11-18.endive`. */
@@ -151,17 +157,14 @@ export function createStripeProvider(config: StripeProviderConfig): PaymentProvi
       message: "Stripe apiKey is required.",
     });
   }
-  const rawWebhookSecret = trimString(config.webhookSecret);
-  if (!rawWebhookSecret) {
-    throw new PaymentError({
-      code: "validation",
-      provider: STRIPE_PROVIDER_NAME,
-      message: "Stripe webhookSecret is required.",
-    });
-  }
+  const webhookSecrets = normalizeSecretList(
+    config.webhookSecret,
+    "Stripe webhookSecret",
+    STRIPE_PROVIDER_NAME,
+  );
 
   const apiKey: string = rawApiKey;
-  const webhookSecret: string = rawWebhookSecret;
+  const cryptoStore = createCryptoKeyStore();
 
   const expectedMode = resolveStripeMode(apiKey, config.mode);
   let apiVersion = DEFAULT_API_VERSION;
@@ -517,6 +520,26 @@ export function createStripeProvider(config: StripeProviderConfig): PaymentProvi
           automaticTax = rawOptions.automaticTax;
         }
 
+        let invoiceCreation: boolean | undefined;
+        if (rawOptions?.invoiceCreation !== undefined) {
+          if (typeof rawOptions.invoiceCreation !== "boolean") {
+            throw new PaymentError({
+              code: "validation",
+              provider: STRIPE_PROVIDER_NAME,
+              message: "providerOptions.stripe.invoiceCreation must be a boolean.",
+            });
+          }
+          if (paymentType !== "one_time") {
+            throw new PaymentError({
+              code: "validation",
+              provider: STRIPE_PROVIDER_NAME,
+              message:
+                "providerOptions.stripe.invoiceCreation is only supported for one_time checkouts (subscriptions create invoices automatically).",
+            });
+          }
+          invoiceCreation = rawOptions.invoiceCreation;
+        }
+
         let locale: string | undefined;
         if (rawOptions?.locale !== undefined) {
           if (typeof rawOptions.locale !== "string") {
@@ -591,6 +614,9 @@ export function createStripeProvider(config: StripeProviderConfig): PaymentProvi
         }
         if (automaticTax !== undefined) {
           params.automatic_tax = { enabled: automaticTax };
+        }
+        if (invoiceCreation !== undefined) {
+          params.invoice_creation = { enabled: invoiceCreation };
         }
         if (locale) {
           params.locale = locale;
@@ -1235,11 +1261,12 @@ export function createStripeProvider(config: StripeProviderConfig): PaymentProvi
 
       async verifyAndParseWebhook(input: WebhookInput): Promise<NormalizedWebhookEvent> {
         return verifyAndParseStripeWebhook(input, {
-          webhookSecret,
+          webhookSecrets,
           webhookToleranceSeconds,
           maxWebhookBodyBytes,
           expectedMode,
           nowFn,
+          cryptoStore,
         });
       },
     },

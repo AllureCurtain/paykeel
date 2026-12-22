@@ -18,7 +18,7 @@ import {
 export interface VerifyAlipayWebhookContext {
   appId: string;
   sellerId?: string;
-  alipayPublicKey: string;
+  alipayPublicKeys: readonly string[];
   maxWebhookBodyBytes?: number;
   nowFn: () => number;
   /** Optional replay tolerance in seconds for `notify_time` (default 0 = disabled). */
@@ -60,14 +60,16 @@ export async function verifyAndParseAlipayWebhook(
   }
 
   const signContent = buildAlipayNotifySignContent(params);
-  const verified = ctx.cryptoStore
-    ? await ctx.cryptoStore.rsaVerifySha256(
-        ctx.alipayPublicKey,
-        signContent,
-        sign,
-        ALIPAY_PROVIDER_NAME,
-      )
-    : await rsaVerifySha256(ctx.alipayPublicKey, signContent, sign, ALIPAY_PROVIDER_NAME);
+  let verified = false;
+  for (const candidateKey of ctx.alipayPublicKeys) {
+    const matched = ctx.cryptoStore
+      ? await ctx.cryptoStore.rsaVerifySha256(candidateKey, signContent, sign, ALIPAY_PROVIDER_NAME)
+      : await rsaVerifySha256(candidateKey, signContent, sign, ALIPAY_PROVIDER_NAME);
+    if (matched) {
+      verified = true;
+      break;
+    }
+  }
   if (!verified) {
     throw new PaymentError({
       code: "signature_invalid",

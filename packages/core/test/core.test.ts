@@ -5,6 +5,7 @@ import {
   assertMinorUnitAmount,
   CURRENCY_EXPONENTS,
   createPaymentClient,
+  createPaymentRouter,
   DEFAULT_MAX_RESPONSE_BYTES,
   edgeFetch,
   edgeFetchRaw,
@@ -30,6 +31,7 @@ import {
   markWebhookSizeChecked,
   normalizeBaseUrl,
   normalizeMetadata,
+  normalizeSecretList,
   toIsoTimestamp,
   trimString,
   unixSecondsToIso,
@@ -1129,5 +1131,211 @@ describe("@paykeel/core — currency exponents, requestId tracking, safe seriali
     expect(fallbackOk.status).toBe(201);
     expect(fallbackOk.rawText).toBe('{"ok":1}');
     expect(fallbackOk.requestId).toBeUndefined();
+  });
+
+  it("normalizes secret lists and routes multi-provider operations via createPaymentRouter", async () => {
+    expect(normalizeSecretList("  whsec_1  ", "webhookSecret", "stripe")).toEqual(["whsec_1"]);
+    const deduped = normalizeSecretList(
+      ["  whsec_cur ", "whsec_prev", "whsec_cur"],
+      "webhookSecret",
+      "stripe",
+    );
+    expect(deduped).toEqual(["whsec_cur", "whsec_prev"]);
+    expect(Object.isFrozen(deduped)).toBe(true);
+
+    for (const badSecret of ["", "   ", [], ["whsec_ok", "  "], 123, null, [123]]) {
+      expect(() => normalizeSecretList(badSecret, "webhookSecret", "stripe")).toThrowError(
+        expect.objectContaining({ code: "validation", provider: "stripe" }),
+      );
+    }
+
+    const makeStubProvider = (name: string, subscription: boolean): PaymentProvider => ({
+      name,
+      capabilities: freezeCapabilities({
+        checkoutModes: ["redirect", "qrcode"],
+        oneTimePayment: true,
+        subscription,
+        customerPortal: subscription,
+        refund: true,
+        closeOrder: true,
+        webhookVerify: "hmac-sha256",
+      }),
+      createCheckout: async (input) => ({
+        provider: name,
+        mode: input.mode ?? "redirect",
+        orderId: input.orderId,
+        providerOrderId: `${name}_${input.orderId}`,
+        checkoutUrl: `https://${name}.test/${input.orderId}`,
+        raw: {},
+      }),
+      getOrder: async (input) => ({
+        provider: name,
+        orderId: input.orderId ?? "ord_1",
+        providerOrderId: input.providerOrderId ?? `${name}_ord_1`,
+        status: "succeeded",
+        money: { amount: 1000, currency: "USD" },
+        metadata: {},
+        raw: {},
+      }),
+      closeOrder: async (input) => ({
+        provider: name,
+        orderId: input.orderId,
+        providerOrderId: input.providerOrderId,
+        closed: true,
+        raw: {},
+      }),
+      refund: async (input) => ({
+        provider: name,
+        refundId: input.refundId,
+        providerRefundId: `re_${name}_${input.refundId}`,
+        orderId: input.orderId,
+        status: "succeeded",
+        money: input.money,
+        raw: {},
+      }),
+      getRefund: async (input) => ({
+        provider: name,
+        refundId: input.refundId ?? "ref_1",
+        providerRefundId: input.providerRefundId ?? `re_${name}_1`,
+        status: "succeeded",
+        money: { amount: 500, currency: "USD" },
+        raw: {},
+      }),
+      getSubscription: async (input) => ({
+        provider: name,
+        subscriptionId: input.subscriptionId,
+        status: "active",
+        cancelAtPeriodEnd: false,
+        metadata: {},
+        raw: {},
+      }),
+      cancelSubscription: async (input) => ({
+        provider: name,
+        subscriptionId: input.subscriptionId,
+        status: input.cancelAtPeriodEnd ? "active" : "canceled",
+        cancelAtPeriodEnd: Boolean(input.cancelAtPeriodEnd),
+        metadata: {},
+        raw: {},
+      }),
+      createPortalSession: async () => ({
+        provider: name,
+        url: `https://${name}.test/portal`,
+        raw: {},
+      }),
+      verifyAndParseWebhook: async () => ({
+        eventId: `evt_${name}_1`,
+        provider: name,
+        type: "payment.succeeded",
+        occurredAt: "2026-12-22T00:00:00.000Z",
+        metadata: {},
+        raw: {},
+      }),
+    });
+
+    const stripeStub = makeStubProvider("stripe", true);
+    const alipayStub = makeStubProvider("alipay", false);
+
+    // Invalid router configs
+    expect(() =>
+      createPaymentRouter(null as unknown as Record<string, PaymentProvider>),
+    ).toThrowError(expect.objectContaining({ code: "validation" }));
+    expect(() => createPaymentRouter({})).toThrowError(
+      expect.objectContaining({ code: "validation" }),
+    );
+    expect(() => createPaymentRouter({ "   ": stripeStub })).toThrowError(
+      expect.objectContaining({ code: "validation" }),
+    );
+    expect(() =>
+      createPaymentRouter(
+        { stripe: stripeStub, alipay: alipayStub },
+        { defaultProvider: "wechat" as unknown as "stripe" },
+      ),
+    ).toThrowError(expect.objectContaining({ code: "validation" }));
+
+    // Single-provider router auto-infers defaultProvider
+    const singleRouter = createPaymentRouter({ stripe: stripeStub });
+    expect(singleRouter.defaultProvider).toBe("stripe");
+    expect(singleRouter.names).toEqual(["stripe"]);
+    expect(Object.isFrozen(singleRouter.names)).toBe(true);
+    expect(Object.isFrozen(singleRouter.providers)).toBe(true);
+    expect((await singleRouter.getOrder("stripe", { orderId: "ord_single" })).provider).toBe(
+      "stripe",
+    );
+
+    // Multi-provider router without defaultProvider requires explicit provider
+    const multiNoDefault = createPaymentRouter({ stripe: stripeStub, alipay: alipayStub });
+    expect(multiNoDefault.defaultProvider).toBeUndefined();
+    expect(multiNoDefault.has(" alipay ")).toBe(true);
+    expect(multiNoDefault.has("   ")).toBe(false);
+    expect(multiNoDefault.has("wechat")).toBe(false);
+    expect(() => multiNoDefault.resolve()).toThrowError(
+      expect.objectContaining({ code: "validation" }),
+    );
+    expect(() => multiNoDefault.get("   ")).toThrowError(
+      expect.objectContaining({ code: "validation" }),
+    );
+    expect(() => multiNoDefault.get("wechat")).toThrowError(
+      expect.objectContaining({ code: "validation" }),
+    );
+
+    // Multi-provider router with defaultProvider delegates all 9 methods cleanly
+    const router = createPaymentRouter(
+      { stripe: stripeStub, alipay: alipayStub },
+      { defaultProvider: "stripe" },
+    );
+    expect(router.defaultProvider).toBe("stripe");
+    expect(router.get().name).toBe("stripe");
+    expect(router.capabilities().subscription).toBe(true);
+    expect(router.capabilities("alipay").subscription).toBe(false);
+
+    const stripeCheckout = await router.createCheckout("stripe", {
+      orderId: "ord_def",
+      money: { amount: 1000, currency: "USD" },
+      subject: "Pro",
+    });
+    expect(stripeCheckout.provider).toBe("stripe");
+
+    const routedCheckout = await router.createCheckout("alipay", {
+      orderId: "ord_cn",
+      money: { amount: 1000, currency: "CNY" },
+      subject: "Credits",
+      mode: "qrcode",
+    });
+    expect(routedCheckout.provider).toBe("alipay");
+
+    expect((await router.getOrder("alipay", { orderId: "ord_cn" })).provider).toBe("alipay");
+    expect((await router.closeOrder("alipay", { orderId: "ord_cn" })).provider).toBe("alipay");
+    expect(
+      (
+        await router.refund("alipay", {
+          refundId: "ref_cn",
+          orderId: "ord_cn",
+          money: { amount: 500, currency: "CNY" },
+        })
+      ).provider,
+    ).toBe("alipay");
+    expect((await router.getRefund("alipay", { refundId: "ref_cn" })).provider).toBe("alipay");
+    expect((await router.getSubscription("stripe", { subscriptionId: "sub_1" })).provider).toBe(
+      "stripe",
+    );
+    expect(
+      (
+        await router.cancelSubscription("stripe", {
+          subscriptionId: "sub_1",
+          cancelAtPeriodEnd: true,
+        })
+      ).cancelAtPeriodEnd,
+    ).toBe(true);
+    expect(
+      (
+        await router.createPortalSession("stripe", {
+          customerId: "cus_1",
+          returnUrl: "https://a.test",
+        })
+      ).provider,
+    ).toBe("stripe");
+    expect(
+      (await router.verifyAndParseWebhook("alipay", { headers: {}, rawBody: "{}" })).provider,
+    ).toBe("alipay");
   });
 });

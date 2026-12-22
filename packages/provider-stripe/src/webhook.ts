@@ -8,6 +8,7 @@ import {
 import {
   asNumber,
   asString,
+  type CryptoKeyStore,
   concatBytes,
   hexToBytes,
   hmacSha256Sign,
@@ -129,11 +130,12 @@ function resolveStripeWebhookEventType(
 }
 
 export interface VerifyStripeWebhookContext {
-  webhookSecret: string;
+  webhookSecrets: readonly string[];
   webhookToleranceSeconds: number;
   maxWebhookBodyBytes?: number;
   expectedMode: StripeMode | undefined;
   nowFn: () => number;
+  cryptoStore?: CryptoKeyStore;
 }
 
 export async function verifyAndParseStripeWebhook(
@@ -167,18 +169,28 @@ export async function verifyAndParseStripeWebhook(
   }
 
   const signedPayload = concatBytes(utf8ToBytes(`${timestamp}.`), rawBytes);
-  const expectedMac = await hmacSha256Sign(ctx.webhookSecret, signedPayload, STRIPE_PROVIDER_NAME);
-
-  let matched = false;
+  const candidateMacs: Uint8Array[] = [];
   for (const candidate of v1Signatures) {
     try {
-      const candidateBytes = hexToBytes(candidate, STRIPE_PROVIDER_NAME);
-      if (timingSafeEqual(expectedMac, candidateBytes)) {
-        matched = true;
-        break;
-      }
+      candidateMacs.push(hexToBytes(candidate, STRIPE_PROVIDER_NAME));
     } catch {
       // Ignore malformed candidate signatures; keep checking others for key rotation.
+    }
+  }
+
+  let matched = false;
+  if (candidateMacs.length > 0) {
+    for (const secret of ctx.webhookSecrets) {
+      const expectedMac = ctx.cryptoStore
+        ? await ctx.cryptoStore.hmacSha256Sign(secret, signedPayload, STRIPE_PROVIDER_NAME)
+        : await hmacSha256Sign(secret, signedPayload, STRIPE_PROVIDER_NAME);
+      for (const candidateBytes of candidateMacs) {
+        if (timingSafeEqual(expectedMac, candidateBytes)) {
+          matched = true;
+          break;
+        }
+      }
+      if (matched) break;
     }
   }
 

@@ -38,6 +38,7 @@ import {
   type JsonRecord,
   normalizeBaseUrl,
   normalizeMetadata,
+  normalizeSecretList,
   stringOrId,
   toIsoTimestamp,
   toStringRecord,
@@ -76,8 +77,11 @@ export type { CreemMode };
 export interface CreemProviderConfig {
   /** Creem API key (`creem_test_...` or `creem_live_...` / `creem_...`). */
   apiKey: string;
-  /** Creem webhook signing secret for `creem-signature` HMAC-SHA256 verification. */
-  webhookSecret: string;
+  /**
+   * Creem webhook signing secret for `creem-signature` HMAC-SHA256 verification, or a non-empty
+   * list of secrets (`[currentSecret, previousSecret]`) for zero-downtime secret rotation.
+   */
+  webhookSecret: string | readonly string[];
   /** Explicit runtime mode selecting live vs test API base and validating response/webhook `mode`. */
   mode?: CreemMode;
   /** Custom API base URL override. */
@@ -106,17 +110,13 @@ export function createCreemProvider(config: CreemProviderConfig): PaymentProvide
       message: "Creem apiKey is required.",
     });
   }
-  const rawWebhookSecret = trimString(config.webhookSecret);
-  if (!rawWebhookSecret) {
-    throw new PaymentError({
-      code: "validation",
-      provider: CREEM_PROVIDER_NAME,
-      message: "Creem webhookSecret is required.",
-    });
-  }
+  const webhookSecrets = normalizeSecretList(
+    config.webhookSecret,
+    "Creem webhookSecret",
+    CREEM_PROVIDER_NAME,
+  );
 
   const apiKey: string = rawApiKey;
-  const webhookSecret: string = rawWebhookSecret;
 
   const expectedMode = resolveCreemMode(apiKey, config.mode);
   const baseUrl = normalizeBaseUrl(
@@ -605,7 +605,7 @@ export function createCreemProvider(config: CreemProviderConfig): PaymentProvide
 
       async verifyAndParseWebhook(input: WebhookInput): Promise<NormalizedWebhookEvent> {
         return verifyAndParseCreemWebhook(input, {
-          webhookSecret,
+          webhookSecrets,
           expectedMode,
           maxWebhookBodyBytes,
           nowFn,

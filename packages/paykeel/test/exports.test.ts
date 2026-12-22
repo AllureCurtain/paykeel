@@ -13,6 +13,8 @@ describe("paykeel — aggregator exports & encapsulation", () => {
     expect(typeof paykeelRoot.createPaymentClient).toBe("function");
     expect(typeof paykeelCore.createPaymentClient).toBe("function");
     expect(paykeelRoot.createPaymentClient).toBe(paykeelCore.createPaymentClient);
+    expect(typeof paykeelRoot.createPaymentRouter).toBe("function");
+    expect(paykeelRoot.createPaymentRouter).toBe(paykeelCore.createPaymentRouter);
     expect(typeof paykeelRoot.PaymentError).toBe("function");
     expect(typeof paykeelRoot.isPaymentError).toBe("function");
     expect(Array.isArray(paykeelRoot.PAYMENT_ERROR_CODES)).toBe(true);
@@ -59,6 +61,10 @@ describe("paykeel — aggregator exports & encapsulation", () => {
     expect(typeof paykeelAdapters.createHonoWebhookHandler).toBe("function");
     expect(typeof paykeelAdapters.createTanStackWebhookHandler).toBe("function");
     expect(typeof paykeelAdapters.createNextWebhookHandler).toBe("function");
+    expect(typeof paykeelAdapters.createWebhookRouter).toBe("function");
+    expect(typeof paykeelAdapters.createHonoWebhookRouter).toBe("function");
+    expect(typeof paykeelAdapters.createTanStackWebhookRouter).toBe("function");
+    expect(typeof paykeelAdapters.createNextWebhookRouter).toBe("function");
 
     expect(typeof paykeelTesting.MockProvider).toBe("function");
     expect(typeof paykeelTesting.signMockWebhook).toBe("function");

@@ -52,7 +52,7 @@ const stripe = createPaymentClient(
 - **金额单位与目录商品**：统一使用整数最小货币单位（如美元美分 `{ amount: 1999, currency: "USD" }` 表示 `$19.99`）。若传入已有 Stripe Price ID（`productId: "price_..."`），可省略 `money` 与 `subject`。注意零/三/四小数货币：`JPY`/`KRW`/`VND` 无小数（`100` 即 `¥100`/`₩100`/`₫100`），`BHD`/`KWD`/`OMR` 为 3 位小数（`1000` 即 `1.000 KWD`），`CLF`/`UYW` 为 4 位小数；可用 `getCurrencyExponent(currency)` 查询 ISO 4217 小数位数，切勿一律按 `÷100` 换算。
 - **数量与类型安全渠道参数**：
   - `CreateCheckoutInput.quantity`（正整数，默认 `1`）映射为 `line_items[0].quantity`。
-  - `providerOptions.stripe` 支持且仅支持：`trialDays`（正整数，仅订阅模式，映射 `subscription_data.trial_period_days`）、`allowPromotionCodes`（布尔，映射 `allow_promotion_codes`）、`automaticTax`（布尔，映射 `automatic_tax: { enabled }`，启用前请核对税务注册地）、`locale`（非空字符串）、`integrationIdentifier`（按单覆盖配置并自动追加随机后缀）。未知键会被白名单校验拒绝。
+  - `providerOptions.stripe` 支持且仅支持：`trialDays`（正整数，仅订阅模式，映射 `subscription_data.trial_period_days`）、`allowPromotionCodes`（布尔，映射 `allow_promotion_codes`）、`automaticTax`（布尔，映射 `automatic_tax: { enabled }`，启用前请核对税务注册地）、`invoiceCreation`（布尔，仅单次付款模式，映射 `invoice_creation: { enabled }` 以自动开具 PDF 发票）、`locale`（非空字符串）、`integrationIdentifier`（按单覆盖配置并自动追加随机后缀）。未知键会被白名单校验拒绝。
 - **幂等保护（全写操作 + 255 字节上限）**：
   - 自动默认幂等键：`createCheckout` -> `paykeel:checkout:${orderId}`，`refund` -> `paykeel:refund:${refundId}`，`closeOrder` -> `paykeel:closeOrder:${id}`，`cancelSubscription` -> `paykeel:cancelSubscription:${subscriptionId}:${immediate|period_end}`，`createPortalSession` -> `paykeel:portal:${customerId}:${hash(returnUrl)}`。
   - 各写操作均支持显式 `idempotencyKey` 覆盖；SDK 会校验其为非空字符串且不超过 Stripe 的 **255 UTF-8 字节**限制。
@@ -67,7 +67,7 @@ const stripe = createPaymentClient(
 - **退款事件防双发**：`refund.updated` 仅在状态跃迁且结果为 `succeeded`（-> `refund.succeeded`）或 `canceled`（-> `refund.failed`）时映射；`failed` 状态由独立的 `refund.failed` 事件映射，避免 Stripe 同时发送 `refund.updated` 与 `refund.failed`（不同 `evt_` ID）导致下游两次触发。
 - **请求追踪与安全日志**：所有结果对象在响应含 `Stripe-Request-Id` 时附带 `requestId`；`PaymentError` 同样携带 `requestId`，且 `PaymentError.toJSON()` 默认**排除 `raw`**，可直接 `JSON.stringify(err)` 记录日志而不会泄露完整上游报文（调试时仍可显式读取 `err.raw`）。
 - **新版本 API 订阅周期兼容**：读取订阅 `currentPeriodStart` / `currentPeriodEnd` 时，自动兼容 `basil` 及更新 API 版本将周期字段移至 `items.data[0]` 的结构。
-- **密钥轮换**：Webhook 验签原生支持同一 `Stripe-Signature` 请求头中包含多个 `v1=...` 签名，平滑兼容 Stripe 滚动轮换密钥窗口。
+- **零停机密钥轮换**：`webhookSecret` 支持传入单个密钥字符串或密钥数组 `[currentSecret, previousSecret]`，且 Webhook 验签原生支持同一 `Stripe-Signature` 请求头中包含多个 `v1=...` 签名，平滑兼容多端点迁移与 Stripe 滚动轮换密钥窗口。
 - **防重复入账说明**：
   - **订阅首付**：`checkout.session.completed`（`mode: "subscription"` 或 `"setup"`）被显式忽略（`unsupported`，适配器返回 HTTP 200），一次性付款由 `checkout.session.completed` 唯一驱动、订阅首付/续费由 `invoice.paid` 唯一驱动。
   - **发票历史事件**：仅将 `invoice.paid` 映射为 `payment.succeeded`，历史事件 `invoice.payment_succeeded` 被显式忽略（`unsupported`）。

@@ -6,7 +6,7 @@
 
 1. **`apiKey`**：在 Creem Dashboard -> **Settings -> API Keys** 生成（测试环境前缀为 `creem_test_...`，生产环境为 `creem_live_...`）。
    - **未知前缀必须显式指定 `mode`**：若 `apiKey` 既不以 `creem_test_` 也不以 `creem_live_` 开头，且未显式传入 `mode: "test" | "live"`，SDK 会抛出 `PaymentError { code: "validation" }`，**不再静默落入 `live` 生产环境**，防止误用新格式/自定义 key 连到生产。显式 `mode` 与密钥前缀冲突时同样报错。
-2. **`webhookSecret`**：在 Creem Dashboard -> **Developers / Webhooks** 创建回调端点（路径如 `/api/webhooks/pay/creem`），获取 Signing Secret。
+2. **`webhookSecret`**：在 Creem Dashboard -> **Developers / Webhooks** 创建回调端点（路径如 `/api/webhooks/pay/creem`），获取 Signing Secret。支持传入单个密钥字符串或数组 `[currentSecret, previousSecret]` 以实现零停机密钥轮换。
 3. **`productId`**：Creem 采用商品目录驱动（Catalog-driven）结账模式，`createCheckout` 必须传入在 Creem 后台创建好的 `prod_...` 商品 ID。
 
 ## 初始化示例

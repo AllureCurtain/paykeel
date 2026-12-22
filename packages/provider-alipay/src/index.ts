@@ -39,6 +39,7 @@ import {
   type JsonRecord,
   normalizeBaseUrl,
   normalizeMetadata,
+  normalizeSecretList,
   trimString,
   utf8ToBytes,
   validateMaxBodyBytes,
@@ -83,9 +84,10 @@ export interface AlipayProviderConfig {
   privateKey: string;
   /**
    * Alipay platform public key (supports SPKI PEM, PKCS#1 PEM, X.509 CERTIFICATE PEM, or bare Base64)
-   * used for synchronous OpenAPI V3 response and async webhook RSA2 verification.
+   * used for synchronous OpenAPI V3 response and async webhook RSA2 verification. Accepts a list of
+   * public keys (`[currentKey, previousKey]`) for zero-downtime key rotation.
    */
-  alipayPublicKey: string;
+  alipayPublicKey: string | readonly string[];
   /**
    * Optional Alipay merchant PID (`seller_id`, e.g. `2088...`). When set, incoming async
    * webhook notifications MUST carry a matching `seller_id`.
@@ -141,18 +143,14 @@ export function createAlipayProvider(config: AlipayProviderConfig): PaymentProvi
       message: "Alipay privateKey is required.",
     });
   }
-  const rawAlipayPublicKey = trimString(config.alipayPublicKey);
-  if (!rawAlipayPublicKey) {
-    throw new PaymentError({
-      code: "validation",
-      provider: ALIPAY_PROVIDER_NAME,
-      message: "Alipay alipayPublicKey is required.",
-    });
-  }
+  const alipayPublicKeys = normalizeSecretList(
+    config.alipayPublicKey,
+    "Alipay alipayPublicKey",
+    ALIPAY_PROVIDER_NAME,
+  );
 
   const appId: string = rawAppId;
   const privateKey: string = rawPrivateKey;
-  const alipayPublicKey: string = rawAlipayPublicKey;
 
   const sellerId = trimString(config.sellerId);
   const baseUrl = normalizeBaseUrl(
@@ -237,12 +235,15 @@ export function createAlipayProvider(config: AlipayProviderConfig): PaymentProvi
       response.rawBytes,
       utf8ToBytes("\n"),
     );
-    const valid = await cryptoStore.rsaVerifySha256(
-      alipayPublicKey,
-      signBytes,
-      signature,
-      ALIPAY_PROVIDER_NAME,
-    );
+    let valid = false;
+    for (const candidateKey of alipayPublicKeys) {
+      if (
+        await cryptoStore.rsaVerifySha256(candidateKey, signBytes, signature, ALIPAY_PROVIDER_NAME)
+      ) {
+        valid = true;
+        break;
+      }
+    }
     if (!valid) {
       throw new PaymentError({
         code: "signature_invalid",
@@ -839,7 +840,7 @@ export function createAlipayProvider(config: AlipayProviderConfig): PaymentProvi
         return verifyAndParseAlipayWebhook(input, {
           appId,
           sellerId,
-          alipayPublicKey,
+          alipayPublicKeys,
           maxWebhookBodyBytes,
           nowFn,
           webhookToleranceSeconds,

@@ -16,6 +16,8 @@ async function main() {
   assert.equal(typeof root.createPaymentClient, "function");
   assert.equal(typeof core.createPaymentClient, "function");
   assert.equal(root.createPaymentClient, core.createPaymentClient);
+  assert.equal(typeof root.createPaymentRouter, "function");
+  assert.equal(root.createPaymentRouter, core.createPaymentRouter);
   assert.equal(typeof root.isPaymentError, "function");
   assert.equal(Array.isArray(root.PAYMENT_ERROR_CODES), true);
   assert.equal(typeof root.edgeFetch, "function");
@@ -32,6 +34,10 @@ async function main() {
   assert.equal(typeof adapters.createHonoWebhookHandler, "function");
   assert.equal(typeof adapters.createTanStackWebhookHandler, "function");
   assert.equal(typeof adapters.createNextWebhookHandler, "function");
+  assert.equal(typeof adapters.createWebhookRouter, "function");
+  assert.equal(typeof adapters.createHonoWebhookRouter, "function");
+  assert.equal(typeof adapters.createTanStackWebhookRouter, "function");
+  assert.equal(typeof adapters.createNextWebhookRouter, "function");
   assert.equal(typeof testing.MockProvider, "function");
   assert.equal(typeof testing.signMockWebhook, "function");
   assert.equal(typeof testing.createMockWebhookRequest, "function");
@@ -107,6 +113,37 @@ async function main() {
   });
   const oversizedRes = await subHandler(oversizedReq);
   assert.equal(oversizedRes.status, 413);
+
+  // Verify multi-provider router + dynamic webhook router + key rotation across dist bundles.
+  const rotAlipay = new testing.MockProvider({
+    name: "alipay",
+    webhookSecret: ["whsec_cur", "whsec_prev"],
+  });
+  const router = root.createPaymentRouter(
+    { wechat: mock, alipay: rotAlipay },
+    { defaultProvider: "wechat" },
+  );
+  const aliSession = await router.createCheckout("alipay", {
+    orderId: "ord_router_ali",
+    money: { amount: 1200, currency: "CNY" },
+    subject: "Router Smoke",
+    mode: "qrcode",
+  });
+  assert.equal(aliSession.provider, "alipay");
+  const aliPaidEvt = rotAlipay.completeOrder("ord_router_ali");
+  const prevSignedReq = await rotAlipay.createSignedWebhookRequest(aliPaidEvt, {
+    url: "https://example.test/webhooks/alipay",
+    secret: "whsec_prev",
+  });
+  const webhookRouter = adapters.createWebhookRouter({
+    providers: router,
+    onEvent: async (evt) => {
+      seen.push(evt.eventId);
+    },
+  });
+  const aliAck = await webhookRouter(prevSignedReq);
+  assert.equal(aliAck.status, 200);
+  assert.equal(await aliAck.text(), "success");
 
   // Verify createPaymentClient rejects structurally incomplete objects at runtime.
   assert.throws(() => root.createPaymentClient({ name: "broken" }), root.isPaymentError);

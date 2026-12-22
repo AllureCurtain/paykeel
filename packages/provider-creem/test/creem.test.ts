@@ -1163,4 +1163,55 @@ describe("@paykeel/provider-creem", () => {
     expect(disputeEvt.amount).toBeUndefined();
     expect(disputeEvt.currency).toBeUndefined();
   });
+
+  it("supports zero-downtime webhookSecret array rotation on Creem webhooks", async () => {
+    expect(() =>
+      createCreemProvider({
+        apiKey: TEST_KEY,
+        webhookSecret: [],
+      }),
+    ).toThrowError(expect.objectContaining({ code: "validation", provider: "creem" }));
+
+    const PRIMARY_SECRET = "creem_whsec_current";
+    const PREVIOUS_SECRET = "creem_whsec_retiring";
+    const creem = createCreemProvider({
+      apiKey: TEST_KEY,
+      webhookSecret: [PRIMARY_SECRET, PREVIOUS_SECRET],
+    });
+
+    const rawBody = JSON.stringify({
+      id: "evt_creem_rot",
+      eventType: "checkout.completed",
+      created_at: 1_750_000_000_000,
+      object: {
+        id: "ch_rot_1",
+        mode: "test",
+        request_id: "ord_creem_rot",
+        order: { amount: 1500, currency: "USD", transaction: "tran_rot_1" },
+      },
+    });
+
+    const sigPrimary = bytesToHex(await hmacSha256Sign(PRIMARY_SECRET, rawBody));
+    const sigPrevious = bytesToHex(await hmacSha256Sign(PREVIOUS_SECRET, rawBody));
+    const sigUntrusted = bytesToHex(await hmacSha256Sign("creem_whsec_other", rawBody));
+
+    const fromPrimary = await creem.verifyAndParseWebhook({
+      headers: { "creem-signature": sigPrimary },
+      rawBody,
+    });
+    expect(fromPrimary.orderId).toBe("ord_creem_rot");
+
+    const fromPrevious = await creem.verifyAndParseWebhook({
+      headers: { "creem-signature": sigPrevious },
+      rawBody,
+    });
+    expect(fromPrevious.orderId).toBe("ord_creem_rot");
+
+    await expect(
+      creem.verifyAndParseWebhook({
+        headers: { "creem-signature": sigUntrusted },
+        rawBody,
+      }),
+    ).rejects.toMatchObject({ code: "signature_invalid", provider: "creem" });
+  });
 });

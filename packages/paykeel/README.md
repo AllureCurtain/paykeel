@@ -45,10 +45,15 @@ The umbrella `paykeel` package exposes tree-shakeable subpaths (`paykeel/core`, 
 4. **Never Auto-Retry Payment Writes:** Mutating calls (`createCheckout`, `refund`, `closeOrder`, `cancelSubscription`) never retry automatically on network or response-body timeout; they throw `PaymentError` (`code === "network_error"`, `isWriteUnknown === true`) so business logic reconciles via `getOrder()` or `getRefund()` first. Outbound requests reject 30x redirects by default (`redirect: "error"`), stream responses under a 4 MiB cap, and support explicit `redirect` / `maxResponseBytes` overrides on `edgeFetchRaw`.
 5. **Raw-Byte Webhook Verification First:** `verifyAndParseWebhook` verifies signatures against unmodified wire bytes before JSON parsing or `AEAD_AES_256_GCM` decryption.
 
-## Provider Extensions, Quantity & Request Tracing
+## Provider Extensions, Multi-Provider Routing & Key Rotation
 
+- **Multi-provider routing (`createPaymentRouter` & `createWebhookRouter`):**
+  - `createPaymentRouter({ stripe, creem, alipay, wechat }, { defaultProvider: "stripe" })` from `paykeel` / `paykeel/core` validates every registered provider, exposes `.capabilities(provider?)`, and dispatches `createCheckout`, `getOrder`, `closeOrder`, `refund`, `getRefund`, `getSubscription`, `cancelSubscription`, `createPortalSession`, and `verifyAndParseWebhook` by provider key.
+  - `createWebhookRouter`, `createHonoWebhookRouter`, `createTanStackWebhookRouter`, and `createNextWebhookRouter` from `paykeel/adapters` mount dynamic `/webhooks/:provider` endpoints while preserving each gateway's native ACK format (`"success"` for Alipay, `{ code: "SUCCESS", message: "OK" }` for WeChat Pay, `{ received: true }` for Stripe/Creem).
+- **Zero-downtime secret & public key rotation:**
+  - `StripeProviderConfig.webhookSecret`, `CreemProviderConfig.webhookSecret`, `AlipayProviderConfig.alipayPublicKey` (both synchronous V3 `alipay-signature` responses and asynchronous RSA2 webhooks), and `MockProviderOptions.webhookSecret` accept `string | readonly string[]` (`[currentKey, previousKey]`); WeChat Pay supports `additionalPublicKeys`.
 - **Typed `providerOptions` escape hatch (whitelist-validated):**
-  - `providerOptions.stripe`: `trialDays`, `allowPromotionCodes`, `automaticTax`, `locale`, `integrationIdentifier`.
+  - `providerOptions.stripe`: `trialDays`, `allowPromotionCodes`, `automaticTax`, `invoiceCreation` (one-time checkouts only, maps to `invoice_creation.enabled`), `locale`, `integrationIdentifier`.
   - `providerOptions.creem`: `discountCode`.
   - `providerOptions.alipay`: `target` (`"page" | "wap"`), `disablePayChannels` (the legacy `metadata.alipay_target` remains accepted but is stripped from `passback_params`).
   - `providerOptions.wechat`: `h5Info` (`type`, `wapUrl`, `wapName`, `appName`, `appUrl`, `packageName`, H5 mode only).
