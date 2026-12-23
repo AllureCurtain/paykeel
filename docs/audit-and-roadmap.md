@@ -319,4 +319,9 @@
 - [x] **落地 P1-5**：设计并实现类型安全 `providerOptions` + `quantity` + WeChat H5 自定义 `h5Info`；全链路透传 `requestId`；实现 `PaymentError.toJSON()` 脱敏 `raw`；完善零/三小数货币提示与工具。
 - [x] **落地风控/争议事件**：在 `WebhookEventType` 增加 `dispute.created` / `dispute.closed` 等事件并接入 Stripe 与 Creem。
 - [x] **落地 P2-1 & P2-2**：用 TypeScript Compiler AST 重写 `scripts/check-edge-purity.mjs`；在 `examples/cloudflare-worker` 引入 `valibot`。
-- [ ] **按需规划 P2-3 & P2-4**：订阅恢复/变更、多渠道路由、原生 App 支付模式，以及基于 `@peculiar/x509` 的独立证书扩展包 `@paykeel/x509`。
+- [x] **落地 P2-3（多渠道路由）**：新增核心 `createPaymentRouter`（`PaymentRouter`）与适配器多渠道 Webhook 路由（`createWebhookRouter`、`createHonoWebhookRouter`、`createTanStackWebhookRouter`、`createNextWebhookRouter`，兼容 Hono / TanStack / Next.js 同步与异步 `params`）。
+- [x] **发布前二次加固（Pre-release Hardening）**：
+  - Stripe：`integrationIdentifier` 改为确定性静态字符串（不追加随机后缀，<=200 字符 `[A-Za-z0-9_.-]`，保证 Edge 重试幂等安全）；取消 `createPortalSession` 与 `cancelSubscription` 的自动默认 `Idempotency-Key` 合成（仅 `createCheckout`/`refund`/`closeOrder` 自动生成，显式传入仍校验 `<=255` UTF-8 字节）；修正 Invoice 展开路径为 `expand[]=payments.data.payment.payment_intent`（4 层上限，必要时再补查 `payment_intents/{id}?expand[]=latest_charge`）；未知 `apiKey` 前缀未显式传 `mode` 时抛 `validation`；`getOrder("in_...")` 未支付/失败发票使用 `amount_due`。
+  - Alipay：异步 Webhook 默认忽略 `TRADE_FINISHED`（防 `TRADE_SUCCESS` 3 个月后新 `notify_id` 二次入账，适配器返回 200 `"success"`），老版不可退款合约可通过 `acceptTradeFinished: true` 显式开启；`getOrder()` 保持将 `TRADE_FINISHED` 映射为 `"succeeded"`。
+  - Cloudflare Worker 示例：`isDuplicateWebhookEventError` 收紧为仅匹配 `paykeel_webhook_events` 约束冲突（防止吞掉下游账本表的 UNIQUE 约束错误），并在 `/api/checkout` 透传可选 `quantity`。
+- [ ] **按需规划 P2-3（其余项）& P2-4**：订阅恢复/变更、原生 App 支付模式，以及基于 `@peculiar/x509` 的独立证书扩展包 `@paykeel/x509`。

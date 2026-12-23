@@ -248,12 +248,11 @@ function errorChainText(error: unknown): string {
 function isDuplicateWebhookEventError(error: unknown): boolean {
   const text = errorChainText(error).toLowerCase();
   if (!text) return false;
-  if (text.includes("unique constraint failed")) return true;
-  if (text.includes("sqlite_constraint_unique")) return true;
   return (
-    text.includes("sqlite_constraint") &&
     text.includes("paykeel_webhook_events") &&
-    text.includes("provider")
+    (text.includes("unique constraint failed") ||
+      text.includes("primary key") ||
+      text.includes("sqlite_constraint"))
   );
 }
 
@@ -389,6 +388,7 @@ const CheckoutBodySchema = v.pipe(
     currency: v.optional(v.string()),
     subject: v.optional(v.string()),
     productId: v.optional(v.string()),
+    quantity: v.optional(v.number()),
     paymentType: v.optional(v.picklist(["one_time", "subscription"] as const)),
     interval: v.optional(v.picklist(["day", "week", "month", "year"] as const)),
     mode: v.optional(v.picklist(["redirect", "qrcode", "jsapi", "h5"] as const)),
@@ -569,6 +569,7 @@ app.post("/api/checkout", async (c) => {
     money,
     subject: body.subject,
     productId: body.productId,
+    quantity: body.quantity,
     paymentType: body.paymentType,
     interval: body.interval,
     mode: body.mode,

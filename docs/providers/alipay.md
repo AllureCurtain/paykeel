@@ -53,7 +53,8 @@ const alipay = createPaymentClient(
   - `getRefund({ orderId, refundId })` 调用 `POST /v3/alipay/trade/fastpay/refund/query` 查询单笔退款状态；若退款记录不存在，抛出 `not_found`。
 - **整数「分」无损转「元」**：业务层始终传入整数「分」（如 `{ amount: 1999, currency: "CNY" }`），SDK 内部通过纯整数整除与取模转换为 `"19.99"`，彻底杜绝浮点数误差。
   - 跨币种提示：人民币 `CNY` 为 2 位小数；若未来扩展其他币种，注意 `JPY`/`KRW`/`VND` 为 0 位小数、`BHD`/`KWD`/`OMR` 为 3 位小数，可用 `getCurrencyExponent(currency)` 查询，切勿一律按 `÷100` 换算。
-- **异步回调防重放与应答**：
+- **异步回调防重放、`TRADE_FINISHED` 防二次入账与应答**：
+  - **`TRADE_FINISHED` 默认忽略**：支付宝在 `TRADE_SUCCESS` 之后约 3 个月（超过可退款期）会以**全新的 `notify_id`** 再次推送 `TRADE_FINISHED` 异步通知。为防止下游按 `eventId` 去重失效导致延迟二次入账，SDK 默认忽略异步 `TRADE_FINISHED`（抛出 `unsupported`，适配器自动返回 HTTP 200 `"success"`）。若商户签约的是旧版不可退款协议且只会收到 `TRADE_FINISHED`，可在初始化配置中显式开启 `acceptTradeFinished: true`。`getOrder()` 查单仍一如既往地将 `TRADE_FINISHED` 映射为 `"succeeded"`。
   - 可选配置 `webhookToleranceSeconds`（**默认 `0` 表示禁用**），因为支付宝异步通知最长会重试约 25 小时，不能默认使用 300 秒窗口。配置为正数后，SDK 会基于已验签的 `notify_time`（东八区 CST 时间）校验是否超出容忍窗口，缺失或格式非法则抛 `signature_invalid`。
   - 异步退款通知优先取单笔实退金额 `send_back_fee`，其次回退 `refund_fee`。
   - 支付宝要求异步通知处理成功后返回纯文本 `"success"`（失败返回 `"failure"`）。使用 `paykeel/adapters` 的 `createWebhookHandler` 时会自动按支付宝协议返回。

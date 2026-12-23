@@ -27,7 +27,8 @@
    - `refund.created` / `refund.updated` / `refund.failed`（唯一退款事件源，携带精确的 `refundId`、`providerRefundId` 与单笔退款金额）
    - `charge.dispute.created` / `charge.dispute.closed`（归一化为 `dispute.created` / `dispute.closed`）
    - `radar.early_fraud_warning.created`（归一化为 `fraud.warning`，需启用 Stripe Radar）
-3. **`integrationIdentifier`**（可选）：调用 `checkout.sessions.create` 时作为 `integration_identifier` 发送的类型安全标识（默认 `"paykeel"`）。SDK 会在配置值或单次覆盖值后自动追加 8 位随机十六进制后缀（按 provider 实例生成），并校验总长度不超过 255 字节，便于 Stripe 侧识别集成来源而无需自行拼接随机数。
+3. **`integrationIdentifier`**（可选）：调用 `checkout.sessions.create` 时作为 `integration_identifier` 发送的静态标识（默认 `"paykeel"`）。SDK **按原样发送该静态字符串，不会追加随机后缀**（确保 Edge 环境下相同 `Idempotency-Key` 重试请求体完全确定一致），并校验其长度不超过 **200 个字符**且仅包含 `[A-Za-z0-9_.-]`。
+4. **`mode` 与密钥前缀校验**：当 `apiKey` 为无法识别的非标准前缀（非 `sk_test_`/`rk_test_`/`sk_live_`/`rk_live_`）且未显式传入 `mode` 时，SDK 会直接抛出 `validation` 错误，防止静默跳过 `livemode` 环境校验。
 
 > **Stripe Tax 税务注册地避坑提示：** 当启用 `providerOptions.stripe.automaticTax: true`（映射为 `automatic_tax: { enabled: true }`）时，必须先在 Stripe Dashboard -> **Tax -> Registrations**（或经 Registrations API）配置有效的税务注册地。若未配置注册地，Stripe 不会报错，而是会**静默按 `$0` 税额**结账。上线自动计税前请务必核对注册地与商品 tax code。
 
@@ -41,8 +42,8 @@ const stripe = createPaymentClient(
   createStripeProvider({
     apiKey: env.STRIPE_SECRET_KEY, // 推荐 rk_test_... / rk_live_...
     webhookSecret: env.STRIPE_WEBHOOK_SECRET,
-    mode: "live", // 可选："test" | "live"，开启后强制校验密钥前缀与 livemode 防串环境
-    integrationIdentifier: "acme-billing", // 可选；SDK 自动追加随机后缀
+    mode: "live", // 可选："test" | "live"；非标准密钥前缀必须显式指定
+    integrationIdentifier: "acme-billing", // 可选静态标识，<=200 字符 [A-Za-z0-9_.-]
   }),
 );
 ```
@@ -52,13 +53,15 @@ const stripe = createPaymentClient(
 - **金额单位与目录商品**：统一使用整数最小货币单位（如美元美分 `{ amount: 1999, currency: "USD" }` 表示 `$19.99`）。若传入已有 Stripe Price ID（`productId: "price_..."`），可省略 `money` 与 `subject`。注意零/三/四小数货币：`JPY`/`KRW`/`VND` 无小数（`100` 即 `¥100`/`₩100`/`₫100`），`BHD`/`KWD`/`OMR` 为 3 位小数（`1000` 即 `1.000 KWD`），`CLF`/`UYW` 为 4 位小数；可用 `getCurrencyExponent(currency)` 查询 ISO 4217 小数位数，切勿一律按 `÷100` 换算。
 - **数量与类型安全渠道参数**：
   - `CreateCheckoutInput.quantity`（正整数，默认 `1`）映射为 `line_items[0].quantity`。
-  - `providerOptions.stripe` 支持且仅支持：`trialDays`（正整数，仅订阅模式，映射 `subscription_data.trial_period_days`）、`allowPromotionCodes`（布尔，映射 `allow_promotion_codes`）、`automaticTax`（布尔，映射 `automatic_tax: { enabled }`，启用前请核对税务注册地）、`invoiceCreation`（布尔，仅单次付款模式，映射 `invoice_creation: { enabled }` 以自动开具 PDF 发票）、`locale`（非空字符串）、`integrationIdentifier`（按单覆盖配置并自动追加随机后缀）。未知键会被白名单校验拒绝。
-- **幂等保护（全写操作 + 255 字节上限）**：
-  - 自动默认幂等键：`createCheckout` -> `paykeel:checkout:${orderId}`，`refund` -> `paykeel:refund:${refundId}`，`closeOrder` -> `paykeel:closeOrder:${id}`，`cancelSubscription` -> `paykeel:cancelSubscription:${subscriptionId}:${immediate|period_end}`，`createPortalSession` -> `paykeel:portal:${customerId}:${hash(returnUrl)}`。
-  - 各写操作均支持显式 `idempotencyKey` 覆盖；SDK 会校验其为非空字符串且不超过 Stripe 的 **255 UTF-8 字节**限制。
+  - `providerOptions.stripe` 支持且仅支持：`trialDays`（正整数，仅订阅模式，映射 `subscription_data.trial_period_days`）、`allowPromotionCodes`（布尔，映射 `allow_promotion_codes`）、`automaticTax`（布尔，映射 `automatic_tax: { enabled }`，启用前请核对税务注册地）、`invoiceCreation`（布尔，仅单次付款模式，映射 `invoice_creation: { enabled }` 以自动开具 PDF 发票）、`locale`（非空字符串）、`integrationIdentifier`（按单覆盖静态标识，不追加随机后缀，<=200 字符且仅限 `[A-Za-z0-9_.-]`）。未知键会被白名单校验拒绝。
+- **幂等保护（核心写操作自动生成 + 255 字节上限）**：
+  - 自动默认幂等键**仅应用于**：`createCheckout` -> `paykeel:checkout:${orderId}`、`refund` -> `paykeel:refund:${refundId}`、`closeOrder` -> `paykeel:closeOrder:${id}`。
+  - `createPortalSession` 与 `cancelSubscription` **不会自动合成默认幂等键**（避免 24 小时内返回已过期的 Billing Portal 会话，或吞掉取消后又恢复的二次取消请求）；调用方仍可按需显式传入 `idempotencyKey`。
+  - 所有写操作的显式 `idempotencyKey` 均会校验为非空字符串且不超过 Stripe 的 **255 UTF-8 字节**限制。
 - **查单与关单兼容**：
   - `getOrder` 支持 `cs_...`（Checkout Session）、`pi_...`（PaymentIntent）与 `in_...`（Invoice）；`closeOrder` 支持 `cs_...` 与 `pi_...`。
-  - 同时兼容 `basil`+ 新版 Invoice（`invoice.payments.data[].payment.payment_intent` / `.charge`）与旧版顶层 `invoice.payment_intent` / `invoice.charge` 双路径解析；必要时会对订阅/发票单补发一次 `GET /v1/invoices/{id}?expand[]=payment_intent.latest_charge`（遵守 Stripe 最多 4 层 expand 限制）。
+  - 同时兼容 `basil`+ 新版 Invoice（`invoice.payments.data[].payment.payment_intent` / `.charge`）与旧版顶层 `invoice.payment_intent` / `invoice.charge` 双路径解析；必要时会对订阅/发票单补发 `GET /v1/invoices/{id}?expand[]=payments.data.payment.payment_intent`（严格遵守 Stripe 最多 4 层 expand 限制），并在需要时再请求 `GET /v1/payment_intents/{id}?expand[]=latest_charge`。
+  - `getOrder({ providerOrderId: "in_..." })` 对未支付/失败的发票使用 `amount_due` 作为订单金额。
   - 订阅 Checkout Session 的 `session.payment_intent` 为 `null` 时，`getOrder({ providerOrderId: "cs_..." })` 会自动解析 `session.invoice` 下的支付引用来计算 `refundedAmount`、`paidAt` 与 `subscriptionId`。
   - `requires_payment_method` 仅在存在 `last_payment_error` 时映射为 `failed`；`payment_status === "no_payment_required"` 映射为 `succeeded`；`paidAt` 优先取自展开的 `latest_charge.created` 或 `invoice.status_transitions.paid_at`。
 - **退款与退款对账**：

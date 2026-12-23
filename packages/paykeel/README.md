@@ -53,14 +53,14 @@ The umbrella `paykeel` package exposes tree-shakeable subpaths (`paykeel/core`, 
 - **Zero-downtime secret & public key rotation:**
   - `StripeProviderConfig.webhookSecret`, `CreemProviderConfig.webhookSecret`, `AlipayProviderConfig.alipayPublicKey` (both synchronous V3 `alipay-signature` responses and asynchronous RSA2 webhooks), and `MockProviderOptions.webhookSecret` accept `string | readonly string[]` (`[currentKey, previousKey]`); WeChat Pay supports `additionalPublicKeys`.
 - **Typed `providerOptions` escape hatch (whitelist-validated):**
-  - `providerOptions.stripe`: `trialDays`, `allowPromotionCodes`, `automaticTax`, `invoiceCreation` (one-time checkouts only, maps to `invoice_creation.enabled`), `locale`, `integrationIdentifier`.
+  - `providerOptions.stripe`: `trialDays`, `allowPromotionCodes`, `automaticTax`, `invoiceCreation` (one-time checkouts only, maps to `invoice_creation.enabled`), `locale`, `integrationIdentifier` (exact static string without random suffix, max 200 chars, `[A-Za-z0-9_.-]`).
   - `providerOptions.creem`: `discountCode`.
   - `providerOptions.alipay`: `target` (`"page" | "wap"`), `disablePayChannels` (the legacy `metadata.alipay_target` remains accepted but is stripped from `passback_params`).
   - `providerOptions.wechat`: `h5Info` (`type`, `wapUrl`, `wapName`, `appName`, `appUrl`, `packageName`, H5 mode only).
   - Unknown option keys or options for another provider are rejected with `validation`.
 - **`quantity?: number`** (positive safe integer, default `1`): mapped to Stripe line-item `quantity` and Creem `units`; Alipay and WeChat reject `quantity > 1` with `validation` (encode the total in `money.amount`).
 - **Upstream `requestId`:** result objects and `PaymentError` carry `requestId` extracted from `Stripe-Request-Id`, `Wechatpay-Request-Id`, `Alipay-Trace-Id`, `Request-Id`, or `X-Request-Id` when present. `PaymentError.toJSON()` omits `raw` so `JSON.stringify(err)` is safe for logs while `err.raw` remains available for explicit debugging.
-- **Webhook risk events:** normalized `WebhookEventType` includes `dispute.created`, `dispute.closed`, and `fraud.warning` (mapped from Stripe `charge.dispute.*` / `radar.early_fraud_warning.created` and Creem `dispute.created`).
+- **Webhook risk events & provider caveats:** normalized `WebhookEventType` includes `dispute.created`, `dispute.closed`, and `fraud.warning` (mapped from Stripe `charge.dispute.*` / `radar.early_fraud_warning.created`, Creem `dispute.created`, and offline `MockProvider.createRiskEvent(...)`). Alipay ignores async `TRADE_FINISHED` webhooks by default (`unsupported`, adapter ACKs `"success"` 200) to prevent 3-month delayed double-crediting after `TRADE_SUCCESS` (opt in via `acceptTradeFinished: true` for legacy non-refundable contracts; `getOrder()` still maps `TRADE_FINISHED` to `"succeeded"`). Stripe auto-synthesizes `Idempotency-Key` only for `createCheckout`, `refund`, and `closeOrder` (not `createPortalSession` or `cancelSubscription`) and requires explicit `mode` when given an unrecognized `apiKey` prefix.
 
 ## Provider Capability Matrix
 

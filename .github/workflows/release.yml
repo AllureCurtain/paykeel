@@ -37,17 +37,16 @@ jobs:
       pull-requests: write
       id-token: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@v6
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
-          node-version: "22"
+          node-version: "24"
           cache: pnpm
-          registry-url: "https://registry.npmjs.org"
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
@@ -67,17 +66,23 @@ jobs:
             echo "No npm publish credentials configured; skipping npm publish. Configure NPM_TOKEN (first publish) or bind npm OIDC Trusted Publishing and set the NPM_TRUSTED_PUBLISHING repository variable."
           fi
 
+      - name: Configure npmrc for NPM_TOKEN publishing
+        if: steps.npm_auth.outputs.mode == 'token'
+        run: |
+          printf 'registry=https://registry.npmjs.org/\n//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}\n' > "${RUNNER_TEMP}/npmrc-token"
+          echo "NPM_CONFIG_USERCONFIG=${RUNNER_TEMP}/npmrc-token" >> "$GITHUB_ENV"
+
       - name: Prepare npm CLI for OIDC Trusted Publishing
         if: steps.npm_auth.outputs.mode == 'oidc'
         run: |
-          # npm OIDC Trusted Publishing requires npm CLI >= 11.5.1.
+          # Ensure npm CLI >= 11.5.1 for OIDC Trusted Publishing without any static _authToken entry.
           npm install --global npm@latest
           printf 'registry=https://registry.npmjs.org/\n' > "${RUNNER_TEMP}/npmrc-oidc"
           echo "NPM_CONFIG_USERCONFIG=${RUNNER_TEMP}/npmrc-oidc" >> "$GITHUB_ENV"
 
       - name: Create Release Pull Request or Publish with NPM_TOKEN
         if: steps.npm_auth.outputs.mode == 'token'
-        uses: changesets/action@v1
+        uses: changesets/action@v2
         with:
           version: pnpm run version-packages
           publish: pnpm run release
@@ -89,7 +94,7 @@ jobs:
 
       - name: Create Release Pull Request or Publish via npm OIDC Trusted Publishing
         if: steps.npm_auth.outputs.mode == 'oidc'
-        uses: changesets/action@v1
+        uses: changesets/action@v2
         with:
           version: pnpm run version-packages
           publish: pnpm run release
@@ -99,7 +104,7 @@ jobs:
 
       - name: Create Release Pull Request (publish skipped without npm credentials)
         if: steps.npm_auth.outputs.mode == 'disabled'
-        uses: changesets/action@v1
+        uses: changesets/action@v2
         with:
           version: pnpm run version-packages
         env:

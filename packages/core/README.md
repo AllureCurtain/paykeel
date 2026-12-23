@@ -12,8 +12,8 @@ pnpm add paykeel
 
 ## Exports
 
-- `@paykeel/core`: `createPaymentClient`, `PaymentError`, `isPaymentError`, `normalizeMoney`, `assertMinorUnitAmount`, `normalizeCurrency`, `extractRawWebhook`, `edgeFetch`, `edgeFetchRaw`, capability helpers, and unified TypeScript types (`PaymentProvider`, `CheckoutSession`, `PaymentOrder`, `RefundResult`, `GetRefundInput`, `Subscription`, `NormalizedWebhookEvent`, etc.).
-- `@paykeel/core/internal`: Internal WebCrypto (`rsaSignSha256`, `rsaVerifySha256`, `hmacSha256Sign`, `hmacSha256Verify`, `aes256GcmDecrypt`, `clearWebCryptoKeyCache`) and encoding helpers shared across official `@paykeel/*` packages. **Do not import `@paykeel/core/internal` in application code.**
+- `@paykeel/core`: `createPaymentClient`, `createPaymentRouter`, `PaymentRouter`, `PaymentError` (with `requestId` and `PaymentError.toJSON()` excluding `raw` by default), `isPaymentError`, `normalizeMoney`, `assertMinorUnitAmount`, `normalizeCurrency`, `CURRENCY_EXPONENTS`, `getCurrencyExponent`, `extractRawWebhook`, `extractRequestId`, `edgeFetch`, `edgeFetchRaw`, capability helpers, and unified TypeScript types (`PaymentProvider`, `ProviderOptions`, `CheckoutSession`, `PaymentOrder`, `RefundResult`, `GetRefundInput`, `Subscription`, `NormalizedWebhookEvent`, etc., with `requestId` surfaced on results when returned by upstream).
+- `@paykeel/core/internal`: Internal WebCrypto (`rsaSignSha256`, `rsaVerifySha256`, `hmacSha256Sign`, `hmacSha256Verify`, `aes256GcmDecrypt`, `createCryptoKeyStore`, `clearWebCryptoKeyCache`) and encoding helpers shared across official `@paykeel/*` packages. **Do not import `@paykeel/core/internal` in application code.**
 
 ## Runtime Guarantees
 

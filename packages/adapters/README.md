@@ -12,3 +12,6 @@ Zero-dependency Web Standard, Hono, TanStack Start, and Next.js App Router webho
   - Stripe, Creem, and others: JSON `{ received: true }` / `{ received: false, code, message }`.
 - Sanitizes public HTTP error responses while passing full error objects to `onError`.
 - Safely acknowledges ignored valid-signature events (`code === "unsupported"`) with HTTP 200 (or custom `ignoredResponse`) and isolates optional `onIgnored` hook failures so valid ignored events are still acknowledged cleanly.
+- Multi-provider webhook routers (`createWebhookRouter`, `createHonoWebhookRouter`, `createTanStackWebhookRouter`, `createNextWebhookRouter`) dispatch dynamic channel routes (e.g. `/api/webhooks/pay/:channel`) to the matching provider:
+  - Supports route `params` extraction across Hono (`c.req.param(...)`), TanStack Start (`params`), and Next.js App Router (both synchronous and Next.js 15+ async `Promise<params>`), with configurable `paramName` (default `"channel"`).
+  - Returns sanitized HTTP `404` for unknown channels and propagates provider-compliant `500` / error responses (passing full errors to `onError`) without leaking internal configuration details.

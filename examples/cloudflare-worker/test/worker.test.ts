@@ -13,7 +13,7 @@ function createFakeD1(): {
   db: D1LikeDatabase;
   events: Map<string, unknown[]>;
   ledger: Map<string, unknown[]>;
-  failNextLedgerInsert: () => void;
+  failNextLedgerInsert: (error?: Error) => void;
 } {
   const events = new Map<string, unknown[]>();
   const ledger = new Map<string, unknown[]>();
@@ -21,7 +21,7 @@ function createFakeD1(): {
     D1LikeStatement,
     { table: "events" | "ledger"; bound: unknown[] }
   >();
-  let shouldFailLedger = false;
+  let nextLedgerError: Error | null = null;
 
   function tableContext(table: "events" | "ledger") {
     return {
@@ -31,9 +31,10 @@ function createFakeD1(): {
   }
 
   function assertInsertAllowed(table: "events" | "ledger", bound: unknown[]) {
-    if (table === "ledger" && shouldFailLedger) {
-      shouldFailLedger = false;
-      throw new Error("D1_ERROR: simulated ledger insert failure: SQLITE_ERROR");
+    if (table === "ledger" && nextLedgerError) {
+      const error = nextLedgerError;
+      nextLedgerError = null;
+      throw error;
     }
     const { map, tableName } = tableContext(table);
     const key = `${String(bound[0])}:${String(bound[1])}`;
@@ -94,8 +95,9 @@ function createFakeD1(): {
     db,
     events,
     ledger,
-    failNextLedgerInsert: () => {
-      shouldFailLedger = true;
+    failNextLedgerInsert: (error?: Error) => {
+      nextLedgerError =
+        error ?? new Error("D1_ERROR: simulated ledger insert failure: SQLITE_ERROR");
     },
   };
 }
@@ -377,6 +379,60 @@ describe("examples/cloudflare-worker", () => {
       expect(duplicate.status).toBe(200);
       expect(events.size).toBe(1);
       expect(ledger.size).toBe(1);
+    } finally {
+      infoSpy.mockRestore();
+      errorSpy.mockRestore();
+    }
+  });
+
+  it("returns HTTP 500 instead of swallowing downstream ledger UNIQUE constraint errors as 200", async () => {
+    const infoSpy = vi.spyOn(console, "info").mockImplementation(() => {});
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const { db, events, ledger, failNextLedgerInsert } = createFakeD1();
+      const env: WorkerEnv = {
+        API_AUTH_TOKEN: API_TOKEN,
+        DB: db,
+        STRIPE_SECRET_KEY: "sk_test_worker_123",
+        STRIPE_WEBHOOK_SECRET: STRIPE_WHSEC,
+      };
+
+      const rawBody = JSON.stringify({
+        id: "evt_worker_ledger_unique_1",
+        type: "checkout.session.completed",
+        livemode: false,
+        created: Math.floor(Date.now() / 1000),
+        data: {
+          object: {
+            id: "cs_worker_ledger_unique_1",
+            livemode: false,
+            mode: "payment",
+            payment_status: "paid",
+            amount_total: 4990,
+            currency: "usd",
+            metadata: { order_id: "ord_worker_ledger_unique_1" },
+          },
+        },
+      });
+      const sig = await signStripeWebhook(rawBody, STRIPE_WHSEC);
+
+      failNextLedgerInsert(
+        new Error(
+          "D1_ERROR: UNIQUE constraint failed: paykeel_ledger_entries.order_id: SQLITE_CONSTRAINT",
+        ),
+      );
+      const res = await app.request(
+        "http://localhost/api/webhooks/pay/stripe",
+        {
+          method: "POST",
+          headers: { "stripe-signature": sig, "content-type": "application/json" },
+          body: rawBody,
+        },
+        env,
+      );
+      expect(res.status).toBe(500);
+      expect(events.size).toBe(0);
+      expect(ledger.size).toBe(0);
     } finally {
       infoSpy.mockRestore();
       errorSpy.mockRestore();

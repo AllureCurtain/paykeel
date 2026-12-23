@@ -22,3 +22,9 @@ updates:
         update-types:
           - minor
           - patch
+    ignore:
+      # Hold TypeScript 7.x major upgrade until tsdown and scripts/check-edge-purity.mjs
+      # migrate off the TypeScript 5/6 JavaScript Compiler API.
+      - dependency-name: "typescript"
+        update-types:
+          - "version-update:semver-major"
