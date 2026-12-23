@@ -46,6 +46,8 @@ import {
   createTanStackWebhookRouter,
   createWebhookHandler,
   createWebhookRouter,
+  type NextRouteContextLike,
+  type TanStackWebhookRouterContextLike,
 } from "paykeel/adapters";
 import { MockProvider } from "paykeel/testing";
 import { createStripeProvider as directStripe } from "@paykeel/provider-stripe";
@@ -93,6 +95,7 @@ const alipayProvider = createAlipayProvider({
   privateKey: "private",
   alipayPublicKey: ["public_current", "public_previous"],
   webhookToleranceSeconds: 60,
+  acceptTradeFinished: false,
 });
 const wechatProvider = createWechatPayProvider({
   appId: "app_id",
@@ -155,6 +158,22 @@ async function run() {
     providers: paymentRouter,
     onEvent: async () => {},
   });
+  const riskEvent = mock.createRiskEvent("ord_1", "dispute.created");
+  const tanstackCtx: TanStackWebhookRouterContextLike = {
+    request: new Request("https://example.test/webhooks/mock/events", {
+      method: "POST",
+      body: "{}",
+    }),
+    params: { provider: "mock" },
+  };
+  const nextCtx: NextRouteContextLike = {
+    params: Promise.resolve({ provider: "mock" }),
+  };
+  const nextRoutedResponse = await nextRouter(
+    new Request("https://example.test/webhooks/mock/events", { method: "POST", body: "{}" }),
+    nextCtx,
+  );
+  const tanstackRoutedResponse = await tanstackRouter(tanstackCtx);
   const response = await handler(
     new Request("https://example.test/webhook", { method: "POST", body: "{}" }),
   );
@@ -163,8 +182,11 @@ async function run() {
   );
   return [
     requestId,
+    riskEvent.type,
     response.status,
     routedResponse.status,
+    nextRoutedResponse.status,
+    tanstackRoutedResponse.status,
     honoRouter,
     tanstackRouter,
     nextRouter,

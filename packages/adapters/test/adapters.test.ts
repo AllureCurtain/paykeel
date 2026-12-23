@@ -691,4 +691,216 @@ describe("@paykeel/adapters", () => {
       "next:wechat",
     ]);
   });
+
+  it("catches thrown errors from resolveProviderKey and routes them through onError and errorResponse", async () => {
+    const providers = {
+      stripe: {
+        name: "stripe",
+        verifyAndParseWebhook: async () => makeEvent("stripe"),
+      },
+    };
+
+    const captured: Array<{ error: unknown; key: string | undefined }> = [];
+    const paymentErrRouter = createWebhookRouter({
+      providers,
+      resolveProviderKey: () => {
+        throw new PaymentError({
+          code: "unauthorized",
+          provider: "stripe",
+          message: "secret header token=sk_live_leaked",
+        });
+      },
+      onEvent: vi.fn(),
+      onError: (error, _req, providerKey) => {
+        captured.push({ error, key: providerKey });
+      },
+    });
+
+    const unauthRes = await paymentErrRouter(
+      new Request("http://localhost:8787/api/webhooks/stripe", { method: "POST", body: "{}" }),
+    );
+    expect(unauthRes.status).toBe(401);
+    const unauthBody = (await unauthRes.json()) as {
+      received: boolean;
+      code: string;
+      message: string;
+    };
+    expect(unauthBody).toEqual({
+      received: false,
+      code: "unauthorized",
+      message: "Unauthorized.",
+    });
+    expect(JSON.stringify(unauthBody)).not.toContain("sk_live_leaked");
+    expect(captured).toHaveLength(1);
+    expect(captured[0]?.key).toBeUndefined();
+
+    const genericErrRouter = createWebhookRouter({
+      providers,
+      resolveProviderKey: () => {
+        throw new Error("internal resolver crash://secret");
+      },
+      onEvent: vi.fn(),
+      onError: (error, _req, providerKey) => {
+        captured.push({ error, key: providerKey });
+      },
+    });
+    const err500Res = await genericErrRouter(
+      new Request("http://localhost:8787/api/webhooks/stripe", { method: "POST", body: "{}" }),
+    );
+    expect(err500Res.status).toBe(500);
+    expect(await err500Res.json()).toEqual({
+      received: false,
+      code: "internal_error",
+      message: "Webhook processing failed.",
+    });
+    expect(captured).toHaveLength(2);
+
+    const customErrRouter = createWebhookRouter({
+      providers,
+      resolveProviderKey: () => {
+        throw new PaymentError({ code: "validation", message: "bad route param" });
+      },
+      onEvent: vi.fn(),
+      errorResponse: (_error, status, providerKey) =>
+        new Response(`resolver:${status}:${providerKey ?? "none"}`, { status }),
+    });
+    const customRes = await customErrRouter(
+      new Request("http://localhost:8787/api/webhooks/stripe", { method: "POST", body: "{}" }),
+    );
+    expect(customRes.status).toBe(400);
+    expect(await customRes.text()).toBe("resolver:400:none");
+  });
+
+  it("supports TanStack Start route params and Next.js App Router sync, async, catch-all, and rejected params", async () => {
+    const seen: string[] = [];
+    const providers = {
+      stripe: {
+        name: "stripe",
+        verifyAndParseWebhook: async () => makeEvent("stripe"),
+      },
+      alipay: {
+        name: "alipay",
+        verifyAndParseWebhook: async () => makeEvent("alipay"),
+      },
+      wechat: {
+        name: "wechat",
+        verifyAndParseWebhook: async () => makeEvent("wechat"),
+      },
+    };
+
+    // TanStack Start params.provider and params.channel on non-trailing routes
+    const tanstackRouter = createTanStackWebhookRouter({
+      providers,
+      onEvent: async (evt, _req, key) => {
+        seen.push(`ts:${key}:${evt.provider}`);
+      },
+    });
+
+    const tsProviderRes = await tanstackRouter({
+      request: new Request("http://localhost:8787/api/webhooks/stripe/events", {
+        method: "POST",
+        body: "{}",
+      }),
+      params: { provider: " stripe " },
+    });
+    expect(tsProviderRes.status).toBe(200);
+    expect(await tsProviderRes.json()).toEqual({ received: true });
+
+    const tsChannelRes = await tanstackRouter({
+      request: new Request("http://localhost:8787/api/webhooks/alipay/events", {
+        method: "POST",
+        body: "a=1",
+      }),
+      params: { channel: "alipay" },
+    });
+    expect(tsChannelRes.status).toBe(200);
+    expect(await tsChannelRes.text()).toBe("success");
+
+    // Next.js App Router: sync params, Next.js 15 async Promise params, catch-all array params, and rejected params
+    const nextErrors: unknown[] = [];
+    const nextRouter = createNextWebhookRouter({
+      providers,
+      onEvent: async (evt, _req, key) => {
+        seen.push(`next:${key}:${evt.provider}`);
+      },
+      onError: (err) => {
+        nextErrors.push(err);
+      },
+    });
+
+    const nextSyncRes = await nextRouter(
+      new Request("http://localhost:8787/api/webhooks/stripe/events", {
+        method: "POST",
+        body: "{}",
+      }),
+      { params: { provider: "stripe" } },
+    );
+    expect(nextSyncRes.status).toBe(200);
+    expect(await nextSyncRes.json()).toEqual({ received: true });
+
+    const nextAsyncRes = await nextRouter(
+      new Request("http://localhost:8787/api/webhooks/alipay/events", {
+        method: "POST",
+        body: "a=1",
+      }),
+      { params: Promise.resolve({ channel: " alipay " }) },
+    );
+    expect(nextAsyncRes.status).toBe(200);
+    expect(await nextAsyncRes.text()).toBe("success");
+
+    const nextArrayRes = await nextRouter(
+      new Request("http://localhost:8787/api/webhooks/wechat/events", {
+        method: "POST",
+        body: "{}",
+      }),
+      { params: Promise.resolve({ provider: ["   ", " wechat ", "events"] }) },
+    );
+    expect(nextArrayRes.status).toBe(200);
+    expect(await nextArrayRes.json()).toEqual({ code: "SUCCESS", message: "OK" });
+
+    // Rejected params Promise is caught and routed to onError + sanitized JSON
+    const rejectedRes = await nextRouter(
+      new Request("http://localhost:8787/api/webhooks/stripe/events", {
+        method: "POST",
+        body: "{}",
+      }),
+      {
+        params: Promise.reject(
+          new PaymentError({ code: "validation", message: "invalid dynamic segment" }),
+        ),
+      },
+    );
+    expect(rejectedRes.status).toBe(400);
+    expect(await rejectedRes.json()).toEqual({
+      received: false,
+      code: "validation",
+      message: "Invalid webhook payload.",
+    });
+    expect(nextErrors).toHaveLength(1);
+
+    // Custom errorResponse when Next.js params Promise rejects
+    const customNextRouter = createNextWebhookRouter({
+      providers,
+      onEvent: vi.fn(),
+      errorResponse: (_err, status, key) =>
+        new Response(`next-err:${status}:${key ?? "none"}`, { status }),
+    });
+    const customRejected = await customNextRouter(
+      new Request("http://localhost:8787/api/webhooks/stripe/events", {
+        method: "POST",
+        body: "{}",
+      }),
+      { params: Promise.reject(new Error("params exploded")) },
+    );
+    expect(customRejected.status).toBe(500);
+    expect(await customRejected.text()).toBe("next-err:500:none");
+
+    expect(seen).toEqual([
+      "ts:stripe:stripe",
+      "ts:alipay:alipay",
+      "next:stripe:stripe",
+      "next:alipay:alipay",
+      "next:wechat:wechat",
+    ]);
+  });
 });

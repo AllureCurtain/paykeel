@@ -632,4 +632,249 @@ describe("@paykeel/testing — MockProvider & signed webhook suite", () => {
       code: "signature_invalid",
     });
   });
+
+  it("populates deterministic requestId across all returned results without altering resource IDs and resets on reset()", async () => {
+    const provider = new MockProvider();
+
+    const session = await provider.createCheckout({
+      orderId: "ord_req_1",
+      money: { amount: 2500, currency: "USD" },
+      subject: "Req ID Plan",
+      paymentType: "subscription",
+      interval: "month",
+      customerId: "cus_req_1",
+    });
+    expect(session.providerOrderId).toBe("chk_mock_1");
+    expect(session.requestId).toBe("req_mock_1");
+
+    const order = await provider.getOrder({ orderId: "ord_req_1" });
+    expect(order.requestId).toBe("req_mock_2");
+
+    const sub = await provider.getSubscription({ subscriptionId: order.subscriptionId! });
+    expect(sub.requestId).toBe("req_mock_3");
+
+    const canceledSub = await provider.cancelSubscription({
+      subscriptionId: order.subscriptionId!,
+      cancelAtPeriodEnd: true,
+    });
+    expect(canceledSub.requestId).toBe("req_mock_4");
+
+    const portal = await provider.createPortalSession({ customerId: "cus_req_1" });
+    expect(portal.requestId).toBe("req_mock_5");
+
+    provider.completeOrder("ord_req_1");
+    const refund = await provider.refund({
+      orderId: "ord_req_1",
+      refundId: "ref_req_1",
+      money: { amount: 1000, currency: "USD" },
+    });
+    expect(refund.requestId).toBe("req_mock_6");
+
+    const replayedRefund = await provider.refund({
+      orderId: "ord_req_1",
+      refundId: "ref_req_1",
+      money: { amount: 1000, currency: "USD" },
+    });
+    expect(replayedRefund.requestId).toBe("req_mock_7");
+
+    const fetchedRefund = await provider.getRefund({ refundId: "ref_req_1" });
+    expect(fetchedRefund.requestId).toBe("req_mock_8");
+
+    await provider.createCheckout({
+      orderId: "ord_req_2",
+      money: { amount: 500, currency: "USD" },
+      subject: "Closeable",
+    });
+    const closed = await provider.closeOrder({ orderId: "ord_req_2" });
+    expect(closed.requestId).toBe("req_mock_10");
+    const closedAgain = await provider.closeOrder({ orderId: "ord_req_2" });
+    expect(closedAgain.requestId).toBe("req_mock_11");
+
+    provider.reset();
+    const afterReset = await provider.createCheckout({
+      orderId: "ord_req_after",
+      money: { amount: 500, currency: "USD" },
+      subject: "Reset Check",
+    });
+    expect(afterReset.providerOrderId).toBe("chk_mock_1");
+    expect(afterReset.requestId).toBe("req_mock_1");
+  });
+
+  it("validates quantity, idempotencyKey, and providerOptions consistently with real providers", async () => {
+    const generic = new MockProvider();
+
+    // Invalid quantity rejected
+    await expect(
+      generic.createCheckout({
+        orderId: "ord_qty_0",
+        money: { amount: 100, currency: "USD" },
+        subject: "Zero Qty",
+        quantity: 0,
+      }),
+    ).rejects.toMatchObject({ code: "validation", provider: "mock" });
+    await expect(
+      generic.createCheckout({
+        orderId: "ord_qty_float",
+        money: { amount: 100, currency: "USD" },
+        subject: "Float Qty",
+        quantity: 1.5,
+      }),
+    ).rejects.toMatchObject({ code: "validation", provider: "mock" });
+
+    // Invalid idempotencyKey rejected on createCheckout, closeOrder, refund, cancelSubscription, createPortalSession
+    const tooLongKey = "k".repeat(256);
+    await expect(
+      generic.createCheckout({
+        orderId: "ord_idem_bad",
+        money: { amount: 100, currency: "USD" },
+        subject: "Bad Idem",
+        idempotencyKey: "   ",
+      }),
+    ).rejects.toMatchObject({ code: "validation", provider: "mock" });
+    await expect(
+      generic.createCheckout({
+        orderId: "ord_idem_long",
+        money: { amount: 100, currency: "USD" },
+        subject: "Long Idem",
+        idempotencyKey: tooLongKey,
+      }),
+    ).rejects.toMatchObject({ code: "validation", provider: "mock" });
+
+    await generic.createCheckout({
+      orderId: "ord_idem_ok",
+      money: { amount: 500, currency: "USD" },
+      subject: "Good Order",
+      paymentType: "subscription",
+      quantity: 2,
+      idempotencyKey: "idem_checkout_1",
+      providerOptions: { stripe: { allowPromotionCodes: true } },
+    });
+    const subOrder = await generic.getOrder({ orderId: "ord_idem_ok" });
+
+    await expect(
+      generic.closeOrder({ orderId: "ord_idem_ok", idempotencyKey: "" }),
+    ).rejects.toMatchObject({ code: "validation", provider: "mock" });
+    await expect(
+      generic.refund({
+        orderId: "ord_idem_ok",
+        refundId: "ref_idem_1",
+        money: { amount: 100, currency: "USD" },
+        idempotencyKey: tooLongKey,
+      }),
+    ).rejects.toMatchObject({ code: "validation", provider: "mock" });
+    await expect(
+      generic.cancelSubscription({
+        subscriptionId: subOrder.subscriptionId!,
+        idempotencyKey: "  ",
+      }),
+    ).rejects.toMatchObject({ code: "validation", provider: "mock" });
+    await expect(
+      generic.createPortalSession({
+        customerId: "cus_1",
+        idempotencyKey: tooLongKey,
+      }),
+    ).rejects.toMatchObject({ code: "validation", provider: "mock" });
+
+    // Generic mock providerOptions validation: non-object, unknown key, non-object value
+    await expect(
+      generic.createCheckout({
+        orderId: "ord_po_bad1",
+        money: { amount: 100, currency: "USD" },
+        subject: "Bad PO",
+        providerOptions: "stripe" as unknown as Record<string, never>,
+      }),
+    ).rejects.toMatchObject({ code: "validation", provider: "mock" });
+    await expect(
+      generic.createCheckout({
+        orderId: "ord_po_bad2",
+        money: { amount: 100, currency: "USD" },
+        subject: "Bad PO Key",
+        providerOptions: { paypal: {} } as unknown as Record<string, never>,
+      }),
+    ).rejects.toMatchObject({ code: "validation", provider: "mock" });
+    await expect(
+      generic.createCheckout({
+        orderId: "ord_po_bad3",
+        money: { amount: 100, currency: "USD" },
+        subject: "Bad PO Value",
+        providerOptions: { stripe: [] as unknown as Record<string, never> },
+      }),
+    ).rejects.toMatchObject({ code: "validation", provider: "mock" });
+
+    // Provider-named mock rejects options targeting another provider
+    const stripeMock = new MockProvider({ name: "stripe" });
+    await expect(
+      stripeMock.createCheckout({
+        orderId: "ord_stripe_po_ok",
+        money: { amount: 100, currency: "USD" },
+        subject: "Stripe PO OK",
+        providerOptions: { stripe: { locale: "en" } },
+      }),
+    ).resolves.toMatchObject({ provider: "stripe", orderId: "ord_stripe_po_ok" });
+
+    await expect(
+      stripeMock.createCheckout({
+        orderId: "ord_stripe_po_other",
+        money: { amount: 100, currency: "USD" },
+        subject: "Wrong Provider PO",
+        providerOptions: { alipay: { target: "page" } },
+      }),
+    ).rejects.toMatchObject({ code: "validation", provider: "stripe" });
+  });
+
+  it("supports createRiskEvent for dispute.created, dispute.closed, fraud.warning, and signed webhook round-trip", async () => {
+    const baseMs = Date.parse("2026-12-20T10:00:00.000Z");
+    const provider = new MockProvider({
+      webhookSecret: "whsec_risk_test",
+      now: () => baseMs,
+    });
+
+    await provider.createCheckout({
+      orderId: "ord_risk_1",
+      money: { amount: 4200, currency: "USD" },
+      subject: "Risk Order",
+      customerId: "cus_risk_1",
+      metadata: { source: "web" },
+    });
+    provider.completeOrder("ord_risk_1");
+
+    const disputeCreated = provider.createRiskEvent("ord_risk_1", "dispute.created");
+    expect(disputeCreated.type).toBe("dispute.created");
+    expect(disputeCreated.orderId).toBe("ord_risk_1");
+    expect(disputeCreated.customerId).toBe("cus_risk_1");
+    expect(disputeCreated.amount).toBe(4200);
+    expect(disputeCreated.currency).toBe("USD");
+    expect(disputeCreated.metadata).toEqual({ source: "web" });
+
+    const disputeClosed = provider.createRiskEvent("ord_risk_1", "dispute.closed");
+    expect(disputeClosed.type).toBe("dispute.closed");
+    expect(disputeClosed.amount).toBe(4200);
+    expect(disputeClosed.currency).toBe("USD");
+
+    const fraudWarning = provider.createRiskEvent("ord_risk_1", "fraud.warning");
+    expect(fraudWarning.type).toBe("fraud.warning");
+    expect(fraudWarning.orderId).toBe("ord_risk_1");
+    expect(fraudWarning.amount).toBeUndefined();
+    expect(fraudWarning.currency).toBeUndefined();
+
+    // Signed webhook round-trip
+    const disputeReq = await provider.createSignedWebhookRequest(disputeCreated);
+    const verifiedDispute = await provider.verifyAndParseWebhook(disputeReq);
+    expect(verifiedDispute.type).toBe("dispute.created");
+    expect(verifiedDispute.orderId).toBe("ord_risk_1");
+    expect(verifiedDispute.amount).toBe(4200);
+
+    const fraudReq = await provider.createSignedWebhookRequest(fraudWarning);
+    const verifiedFraud = await provider.verifyAndParseWebhook(fraudReq);
+    expect(verifiedFraud.type).toBe("fraud.warning");
+    expect(verifiedFraud.amount).toBeUndefined();
+
+    // Invalid risk event type & missing order rejected
+    expect(() =>
+      provider.createRiskEvent("ord_risk_1", "payment.succeeded" as unknown as "dispute.created"),
+    ).toThrowError(expect.objectContaining({ code: "validation", provider: "mock" }));
+    expect(() => provider.createRiskEvent("ord_missing", "dispute.created")).toThrowError(
+      expect.objectContaining({ code: "not_found", provider: "mock" }),
+    );
+  });
 });

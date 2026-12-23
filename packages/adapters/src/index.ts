@@ -455,7 +455,17 @@ export function createWebhookRouter(
   const resolveKey = options.resolveProviderKey ?? extractTrailingPathSegment;
 
   return async (request: Request): Promise<Response> => {
-    const rawKey = resolveKey(request);
+    let rawKey: string | undefined;
+    try {
+      rawKey = resolveKey(request);
+    } catch (error) {
+      await safeInvokeRouterErrorHook(options.onError, error, request, undefined);
+      const status = mapErrorToHttpStatus(error);
+      return options.errorResponse
+        ? options.errorResponse(error, status, undefined)
+        : defaultErrorResponse("router", error, status);
+    }
+
     const providerKey =
       typeof rawKey === "string" && rawKey.trim().length > 0 ? rawKey.trim() : undefined;
     const handler = providerKey ? handlers.get(providerKey) : undefined;
@@ -521,15 +531,58 @@ export function createHonoWebhookRouter(
   };
 }
 
+/** Minimal structural type matching TanStack Start server route handler input with optional route `params`. */
+export interface TanStackWebhookRouterContextLike extends TanStackRouteContextLike {
+  params?: Record<string, string | undefined>;
+}
+
 /**
  * Multi-provider TanStack Start server route adapter:
  * `handlers: { POST: createTanStackWebhookRouter({ providers: router, ... }) }`.
  */
 export function createTanStackWebhookRouter(
   options: WebhookRouterOptions,
-): (context: TanStackRouteContextLike) => Promise<Response> {
-  const handle = createWebhookRouter(options);
-  return (context: TanStackRouteContextLike) => handle(context.request);
+): (context: TanStackWebhookRouterContextLike) => Promise<Response> {
+  if (options.resolveProviderKey) {
+    const handle = createWebhookRouter(options);
+    return (context: TanStackWebhookRouterContextLike) => handle(context.request);
+  }
+  const paramOverrides = new WeakMap<Request, string>();
+  const handle = createWebhookRouter({
+    ...options,
+    resolveProviderKey: (request) =>
+      paramOverrides.get(request) ?? extractTrailingPathSegment(request),
+  });
+  return (context: TanStackWebhookRouterContextLike) => {
+    const routeParam = context.params?.provider?.trim() || context.params?.channel?.trim();
+    if (routeParam) {
+      paramOverrides.set(context.request, routeParam);
+    }
+    return handle(context.request);
+  };
+}
+
+/** Minimal structural type matching Next.js App Router dynamic route context (sync or Next.js 15+ async `params`). */
+export interface NextRouteContextLike {
+  params?:
+    | Record<string, string | readonly string[] | undefined>
+    | Promise<Record<string, string | readonly string[] | undefined>>;
+}
+
+function extractFirstParamValue(value: string | readonly string[] | undefined): string | undefined {
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    return trimmed.length > 0 ? trimmed : undefined;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      if (typeof item === "string") {
+        const trimmed = item.trim();
+        if (trimmed.length > 0) return trimmed;
+      }
+    }
+  }
+  return undefined;
 }
 
 /**
@@ -538,6 +591,36 @@ export function createTanStackWebhookRouter(
  */
 export function createNextWebhookRouter(
   options: WebhookRouterOptions,
-): (request: Request) => Promise<Response> {
-  return createWebhookRouter(options);
+): (request: Request, context?: NextRouteContextLike) => Promise<Response> {
+  if (options.resolveProviderKey) {
+    const handle = createWebhookRouter(options);
+    return (request: Request) => handle(request);
+  }
+  const paramOverrides = new WeakMap<Request, string>();
+  const handle = createWebhookRouter({
+    ...options,
+    resolveProviderKey: (request) =>
+      paramOverrides.get(request) ?? extractTrailingPathSegment(request),
+  });
+  return async (request: Request, context?: NextRouteContextLike): Promise<Response> => {
+    if (context?.params !== undefined) {
+      let resolvedParams: Record<string, string | readonly string[] | undefined> | undefined;
+      try {
+        resolvedParams = await context.params;
+      } catch (error) {
+        await safeInvokeRouterErrorHook(options.onError, error, request, undefined);
+        const status = mapErrorToHttpStatus(error);
+        return options.errorResponse
+          ? options.errorResponse(error, status, undefined)
+          : defaultErrorResponse("router", error, status);
+      }
+      const routeParam =
+        extractFirstParamValue(resolvedParams?.provider) ??
+        extractFirstParamValue(resolvedParams?.channel);
+      if (routeParam) {
+        paramOverrides.set(request, routeParam);
+      }
+    }
+    return handle(request);
+  };
 }

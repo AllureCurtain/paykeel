@@ -30,15 +30,19 @@ import {
 import {
   attachProviderMaxWebhookBodyBytes,
   concatBytes,
+  getProviderOptionsEntry,
   hexToBytes,
   hmacSha256Verify,
+  isRecord,
   normalizeMetadata,
   normalizeSecretList,
   trimString,
   utf8ToBytes,
   validateBillingInterval,
+  validateIdempotencyKey,
   validateMaxBodyBytes,
   validatePaymentType,
+  validateQuantity,
   validateWebhookToleranceSeconds,
 } from "@paykeel/core/internal";
 import {
@@ -135,6 +139,7 @@ export class MockProvider implements PaymentProvider {
   private readonly now: () => number;
 
   private sequence = 0;
+  private requestSequence = 0;
   private readonly ordersByOrderId = new Map<string, PaymentOrder>();
   private readonly orderIdByProviderId = new Map<string, string>();
   private readonly refundsById = new Map<string, RefundResult>();
@@ -212,6 +217,7 @@ export class MockProvider implements PaymentProvider {
 
   reset(): void {
     this.sequence = 0;
+    this.requestSequence = 0;
     this.ordersByOrderId.clear();
     this.orderIdByProviderId.clear();
     this.refundsById.clear();
@@ -231,6 +237,11 @@ export class MockProvider implements PaymentProvider {
   private nextId(prefix: string): string {
     this.sequence += 1;
     return `${prefix}_${this.name}_${this.sequence}`;
+  }
+
+  private nextRequestId(): string {
+    this.requestSequence += 1;
+    return `req_${this.name}_${this.requestSequence}`;
   }
 
   private isoNow(): string {
@@ -282,6 +293,44 @@ export class MockProvider implements PaymentProvider {
         provider: this.name,
         message: "subject is required when productId is not provided.",
       });
+    }
+
+    validateQuantity(input.quantity, this.name);
+    validateIdempotencyKey(input.idempotencyKey, this.name);
+    if (input.providerOptions !== undefined) {
+      if (
+        this.name === "stripe" ||
+        this.name === "creem" ||
+        this.name === "alipay" ||
+        this.name === "wechat"
+      ) {
+        getProviderOptionsEntry(input.providerOptions, this.name, this.name);
+      } else {
+        if (!isRecord(input.providerOptions)) {
+          throw new PaymentError({
+            code: "validation",
+            provider: this.name,
+            message: "providerOptions must be a plain object keyed by provider name.",
+          });
+        }
+        const allowedKeys = ["stripe", "creem", "alipay", "wechat"];
+        for (const [key, value] of Object.entries(input.providerOptions)) {
+          if (!allowedKeys.includes(key)) {
+            throw new PaymentError({
+              code: "validation",
+              provider: this.name,
+              message: `Unknown providerOptions key "${key}". Expected one of: ${allowedKeys.join(", ")}.`,
+            });
+          }
+          if (value !== undefined && !isRecord(value)) {
+            throw new PaymentError({
+              code: "validation",
+              provider: this.name,
+              message: `providerOptions.${key} must be a plain object.`,
+            });
+          }
+        }
+      }
     }
 
     const paymentType = validatePaymentType(input.paymentType, this.name);
@@ -400,6 +449,7 @@ export class MockProvider implements PaymentProvider {
           }
         : {}),
       ...(expiresAt ? { expiresAt } : {}),
+      requestId: this.nextRequestId(),
       raw: { mock: true, providerOrderId, mode },
     };
 
@@ -413,12 +463,14 @@ export class MockProvider implements PaymentProvider {
       ...order,
       money: { ...order.money },
       metadata: { ...order.metadata },
+      requestId: this.nextRequestId(),
     };
   }
 
   async closeOrder(input: CloseOrderInput): Promise<CloseOrderResult> {
     this.checkIntercept("closeOrder");
     assertCapability(this.name, this.capabilities.closeOrder, "closeOrder");
+    validateIdempotencyKey(input.idempotencyKey, this.name);
 
     const order = this.findOrder(input);
     if (order.status === "closed") {
@@ -427,6 +479,7 @@ export class MockProvider implements PaymentProvider {
         orderId: order.orderId,
         providerOrderId: order.providerOrderId,
         closed: true,
+        requestId: this.nextRequestId(),
         raw: { mock: true, alreadyClosed: true },
       };
     }
@@ -444,6 +497,7 @@ export class MockProvider implements PaymentProvider {
       orderId: order.orderId,
       providerOrderId: order.providerOrderId,
       closed: true,
+      requestId: this.nextRequestId(),
       raw: { mock: true, status: "closed" },
     };
   }
@@ -451,6 +505,7 @@ export class MockProvider implements PaymentProvider {
   async refund(input: RefundInput): Promise<RefundResult> {
     this.checkIntercept("refund");
     assertCapability(this.name, this.capabilities.refund, "refund");
+    validateIdempotencyKey(input.idempotencyKey, this.name);
 
     const refundId = trimString(input.refundId);
     if (!refundId) {
@@ -476,7 +531,7 @@ export class MockProvider implements PaymentProvider {
           message: `Idempotent refundId "${refundId}" was already used with different money parameters.`,
         });
       }
-      return { ...existing, money: { ...existing.money } };
+      return { ...existing, money: { ...existing.money }, requestId: this.nextRequestId() };
     }
 
     const order = this.findOrder(input);
@@ -522,7 +577,7 @@ export class MockProvider implements PaymentProvider {
 
     this.refundsById.set(refundId, result);
     this.refundIdByProviderId.set(providerRefundId, refundId);
-    return { ...result, money: { ...result.money } };
+    return { ...result, money: { ...result.money }, requestId: this.nextRequestId() };
   }
 
   async getRefund(input: GetRefundInput): Promise<RefundResult> {
@@ -550,7 +605,7 @@ export class MockProvider implements PaymentProvider {
         message: `Refund "${refundId ?? providerRefundId}" was not found.`,
       });
     }
-    return { ...existing, money: { ...existing.money } };
+    return { ...existing, money: { ...existing.money }, requestId: this.nextRequestId() };
   }
 
   async getSubscription(input: GetSubscriptionInput): Promise<Subscription> {
@@ -573,12 +628,13 @@ export class MockProvider implements PaymentProvider {
         message: `Subscription "${subId}" was not found.`,
       });
     }
-    return { ...sub, metadata: { ...sub.metadata } };
+    return { ...sub, metadata: { ...sub.metadata }, requestId: this.nextRequestId() };
   }
 
   async cancelSubscription(input: CancelSubscriptionInput): Promise<Subscription> {
     this.checkIntercept("cancelSubscription");
     assertCapability(this.name, this.capabilities.subscription, "subscription");
+    validateIdempotencyKey(input.idempotencyKey, this.name);
 
     const subId = trimString(input.subscriptionId);
     if (!subId) {
@@ -606,12 +662,13 @@ export class MockProvider implements PaymentProvider {
       sub.cancelAtPeriodEnd = false;
     }
 
-    return { ...sub, metadata: { ...sub.metadata } };
+    return { ...sub, metadata: { ...sub.metadata }, requestId: this.nextRequestId() };
   }
 
   async createPortalSession(input: CreatePortalSessionInput): Promise<PortalSession> {
     this.checkIntercept("createPortalSession");
     assertCapability(this.name, this.capabilities.customerPortal, "customerPortal");
+    validateIdempotencyKey(input.idempotencyKey, this.name);
 
     const customerId = trimString(input.customerId);
     if (!customerId) {
@@ -628,6 +685,7 @@ export class MockProvider implements PaymentProvider {
     return {
       provider: this.name,
       url: `https://portal.mock.paykeel.test/session/${encodeURIComponent(customerId)}${returnQuery}`,
+      requestId: this.nextRequestId(),
       raw: { mock: true, customerId },
     };
   }
@@ -922,6 +980,38 @@ export class MockProvider implements PaymentProvider {
       currentPeriodEnd: sub.currentPeriodEnd,
       metadata: { ...sub.metadata },
       raw: { mock: true, subscriptionId: sub.subscriptionId, type: resolvedType },
+    };
+  }
+
+  /**
+   * Test helper: creates a normalized `dispute.created`, `dispute.closed`, or `fraud.warning`
+   * risk event for an existing mock order.
+   */
+  createRiskEvent(
+    orderId: string,
+    type: "dispute.created" | "dispute.closed" | "fraud.warning",
+  ): NormalizedWebhookEvent {
+    if (type !== "dispute.created" && type !== "dispute.closed" && type !== "fraud.warning") {
+      throw new PaymentError({
+        code: "validation",
+        provider: this.name,
+        message: `Invalid risk event type "${String(type)}". Expected "dispute.created", "dispute.closed", or "fraud.warning".`,
+      });
+    }
+    const order = this.findOrder({ orderId });
+    return {
+      eventId: this.nextId("evt"),
+      provider: this.name,
+      type,
+      occurredAt: this.isoNow(),
+      orderId: order.orderId,
+      providerOrderId: order.providerOrderId,
+      customerId: order.customerId,
+      ...(type !== "fraud.warning"
+        ? { amount: order.money.amount, currency: order.money.currency }
+        : {}),
+      metadata: { ...order.metadata },
+      raw: { mock: true, orderId: order.orderId, type },
     };
   }
 
