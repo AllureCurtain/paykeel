@@ -23,6 +23,8 @@ export interface VerifyAlipayWebhookContext {
   nowFn: () => number;
   /** Optional replay tolerance in seconds for `notify_time` (default 0 = disabled). */
   webhookToleranceSeconds?: number;
+  /** When true, emit `payment.succeeded` for `TRADE_FINISHED` notifications (default `false`). */
+  acceptTradeFinished?: boolean;
   /** Optional per-provider-instance lazy key cache. */
   cryptoStore?: CryptoKeyStore;
 }
@@ -133,7 +135,11 @@ export async function verifyAndParseAlipayWebhook(
     gmtRefund || (outBizNo && (sendBackFeeFen > 0 || refundFeeFen > 0)),
   );
 
-  const eventType = mapAlipayWebhookType(tradeStatus, isRefundNotification);
+  const eventType = mapAlipayWebhookType(
+    tradeStatus,
+    isRefundNotification,
+    Boolean(ctx.acceptTradeFinished),
+  );
   if (!eventType) {
     throw new PaymentError({
       code: "unsupported",

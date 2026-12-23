@@ -27,7 +27,7 @@ export function detectStripeModeFromApiKey(apiKey: string): StripeMode | undefin
   return undefined;
 }
 
-export function resolveStripeMode(apiKey: string, mode?: StripeMode): StripeMode | undefined {
+export function resolveStripeMode(apiKey: string, mode?: StripeMode): StripeMode {
   const validatedMode = validateRuntimeMode(mode, STRIPE_PROVIDER_NAME);
   const keyMode = detectStripeModeFromApiKey(apiKey);
   if (validatedMode && keyMode && validatedMode !== keyMode) {
@@ -37,7 +37,16 @@ export function resolveStripeMode(apiKey: string, mode?: StripeMode): StripeMode
       message: `Stripe API key prefix indicates "${keyMode}" mode, which conflicts with configured mode "${validatedMode}".`,
     });
   }
-  return validatedMode ?? keyMode;
+  const resolved = validatedMode ?? keyMode;
+  if (!resolved) {
+    throw new PaymentError({
+      code: "validation",
+      provider: STRIPE_PROVIDER_NAME,
+      message:
+        'Unrecognized Stripe apiKey prefix (expected "sk_test_", "rk_test_", "sk_live_", or "rk_live_"). Pass mode: "test" or "live" explicitly.',
+    });
+  }
+  return resolved;
 }
 
 export function assertStripeLivemode(

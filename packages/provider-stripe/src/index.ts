@@ -82,27 +82,7 @@ const ALLOWED_STRIPE_CHECKOUT_OPTIONS = [
   "locale",
   "integrationIdentifier",
 ] as const;
-const INVOICE_PAYMENT_EXPAND = "expand[]=payments.data.payment.payment_intent.latest_charge";
-const stripeTextEncoder = new TextEncoder();
-
-function generateIntegrationSuffix(): string {
-  const bytes = new Uint8Array(4);
-  crypto.getRandomValues(bytes);
-  let suffix = "";
-  for (const byte of bytes) {
-    suffix += byte.toString(16).padStart(2, "0");
-  }
-  return suffix;
-}
-
-function fnv1aHex(value: string): string {
-  let hash = 0x811c9dc5;
-  for (let index = 0; index < value.length; index += 1) {
-    hash ^= value.charCodeAt(index);
-    hash = Math.imul(hash, 0x01000193);
-  }
-  return (hash >>> 0).toString(16).padStart(8, "0");
-}
+const INVOICE_PAYMENT_EXPAND = "expand[]=payments.data.payment.payment_intent";
 
 export const STRIPE_CAPABILITIES = freezeCapabilities({
   checkoutModes: ["redirect"],
@@ -129,9 +109,10 @@ export interface StripeProviderConfig {
   /** Pinned Stripe-Version header. Defaults to `2026-11-18.endive`. */
   apiVersion?: string;
   /**
-   * Base identifier sent as `integration_identifier` on `checkout.sessions.create`. A random
-   * 8-character suffix is appended per provider instance (e.g. `paykeel_9f3a1c2b`). Can be
-   * overridden per checkout via `providerOptions.stripe.integrationIdentifier`.
+   * Stable identifier sent as `integration_identifier` on `checkout.sessions.create`.
+   * Defaults to `"paykeel"` (no random suffix, preserving idempotent retries across Edge isolates).
+   * Must match `/^[A-Za-z0-9_.-]+$/` and be at most 200 characters. Can be overridden per
+   * checkout via `providerOptions.stripe.integrationIdentifier`.
    */
   integrationIdentifier?: string;
   /** Custom API base URL (defaults to `https://api.stripe.com`). */
@@ -180,7 +161,6 @@ export function createStripeProvider(config: StripeProviderConfig): PaymentProvi
     apiVersion = trimmedApiVersion;
   }
 
-  const integrationSuffix = generateIntegrationSuffix();
   function resolveIntegrationIdentifier(rawBase: unknown, context: string): string {
     if (rawBase !== undefined && typeof rawBase !== "string") {
       throw new PaymentError({
@@ -197,22 +177,21 @@ export function createStripeProvider(config: StripeProviderConfig): PaymentProvi
         message: `${context} must be a non-empty string.`,
       });
     }
-    if (!/^[A-Za-z0-9_-]+$/.test(base)) {
+    if (!/^[A-Za-z0-9_.-]+$/.test(base)) {
       throw new PaymentError({
         code: "validation",
         provider: STRIPE_PROVIDER_NAME,
-        message: `${context} may contain only letters, digits, underscores, and hyphens.`,
+        message: `${context} may contain only letters, digits, periods, underscores, and hyphens.`,
       });
     }
-    const identifier = `${base}_${integrationSuffix}`;
-    if (stripeTextEncoder.encode(identifier).length > 255) {
+    if (base.length > 200) {
       throw new PaymentError({
         code: "validation",
         provider: STRIPE_PROVIDER_NAME,
-        message: `${context} must not exceed 255 UTF-8 bytes after the random suffix is appended.`,
+        message: `${context} must not exceed 200 characters.`,
       });
     }
-    return identifier;
+    return base;
   }
 
   const integrationIdentifier = resolveIntegrationIdentifier(
@@ -758,12 +737,19 @@ export function createStripeProvider(config: StripeProviderConfig): PaymentProvi
           }
 
           const amount =
-            asNumber(invoice.amount_paid) ??
-            asNumber(invoice.amount_due) ??
-            asNumber(invoice.total) ??
-            asNumber(invoice.subtotal) ??
-            asNumber(invoice.amount) ??
-            0;
+            baseStatus === "succeeded"
+              ? (asNumber(invoice.amount_paid) ??
+                asNumber(invoice.total) ??
+                asNumber(invoice.amount_due) ??
+                asNumber(invoice.subtotal) ??
+                asNumber(invoice.amount) ??
+                0)
+              : (asNumber(invoice.amount_due) ??
+                asNumber(invoice.total) ??
+                asNumber(invoice.subtotal) ??
+                asNumber(invoice.amount_paid) ??
+                asNumber(invoice.amount) ??
+                0);
           const refundedAmount = Math.max(
             resolved.refundedAmount,
             extractRefundedAmountFromInvoice(invoice),
@@ -1177,10 +1163,7 @@ export function createStripeProvider(config: StripeProviderConfig): PaymentProvi
           });
         }
         const cancelAtPeriodEnd = Boolean(input.cancelAtPeriodEnd);
-        const idempotencyKey = resolveIdempotencyKey(
-          input.idempotencyKey,
-          `paykeel:cancelSubscription:${subId}:${cancelAtPeriodEnd ? "period_end" : "immediate"}`,
-        );
+        const idempotencyKey = validateIdempotencyKey(input.idempotencyKey, STRIPE_PROVIDER_NAME);
 
         const { data, requestId } = cancelAtPeriodEnd
           ? await requestStripe({
@@ -1224,10 +1207,7 @@ export function createStripeProvider(config: StripeProviderConfig): PaymentProvi
             message: "customerId and returnUrl are required for Stripe createPortalSession().",
           });
         }
-        const idempotencyKey = resolveIdempotencyKey(
-          input.idempotencyKey,
-          `paykeel:portal:${customerId}:${fnv1aHex(returnUrl)}`,
-        );
+        const idempotencyKey = validateIdempotencyKey(input.idempotencyKey, STRIPE_PROVIDER_NAME);
 
         const { data, requestId } = await requestStripe({
           method: "POST",

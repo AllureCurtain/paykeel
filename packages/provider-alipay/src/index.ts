@@ -110,6 +110,13 @@ export interface AlipayProviderConfig {
    */
   requireResponseSignature?: boolean;
   /**
+   * When true, treat `TRADE_FINISHED` async webhook notifications as `payment.succeeded`.
+   * Defaults to `false` because Alipay sends `TRADE_FINISHED` ~3 months after `TRADE_SUCCESS`
+   * (once the refund window closes) with a new `notify_id`, which would otherwise risk
+   * double-crediting orders if consumers only deduplicate by `eventId`.
+   */
+  acceptTradeFinished?: boolean;
+  /**
    * Optional replay tolerance window in seconds for async webhook `notify_time` (UTC+8).
    * Defaults to `0` (disabled) because Alipay retries notifications for up to 25 hours.
    */
@@ -169,6 +176,7 @@ export function createAlipayProvider(config: AlipayProviderConfig): PaymentProvi
     });
   }
   const requireResponseSignature = Boolean(config.requireResponseSignature);
+  const acceptTradeFinished = Boolean(config.acceptTradeFinished);
   const webhookToleranceSeconds = validateWebhookToleranceSeconds(
     config.webhookToleranceSeconds,
     ALIPAY_PROVIDER_NAME,
@@ -204,7 +212,7 @@ export function createAlipayProvider(config: AlipayProviderConfig): PaymentProvi
   }
 
   async function verifyResponseSignatureIfPresent(response: EdgeRawResponse): Promise<void> {
-    const signature = response.headers.get("alipay-signature");
+    const signature = response.headers.get("alipay-signature")?.trim();
     if (!signature) {
       if (response.ok && requireResponseSignature) {
         throw new PaymentError({
@@ -218,8 +226,8 @@ export function createAlipayProvider(config: AlipayProviderConfig): PaymentProvi
       return;
     }
 
-    const timestamp = response.headers.get("alipay-timestamp");
-    const nonce = response.headers.get("alipay-nonce");
+    const timestamp = response.headers.get("alipay-timestamp")?.trim();
+    const nonce = response.headers.get("alipay-nonce")?.trim();
     if (!timestamp || !nonce) {
       throw new PaymentError({
         code: "signature_invalid",
@@ -844,6 +852,7 @@ export function createAlipayProvider(config: AlipayProviderConfig): PaymentProvi
           maxWebhookBodyBytes,
           nowFn,
           webhookToleranceSeconds,
+          acceptTradeFinished,
           cryptoStore,
         });
       },

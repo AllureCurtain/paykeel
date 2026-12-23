@@ -787,7 +787,8 @@ describe("@paykeel/provider-stripe", () => {
         });
       }
       if (url.includes("/v1/invoices/in_sub_1")) {
-        expect(url).toContain("expand[]=payments.data.payment.payment_intent.latest_charge");
+        expect(url).toContain("expand[]=payments.data.payment.payment_intent");
+        expect(url).not.toContain("latest_charge");
         return jsonResponse({
           id: "in_sub_1",
           status: "paid",
@@ -1513,9 +1514,7 @@ describe("@paykeel/provider-stripe", () => {
     expect(requests[0]?.body?.get("automatic_tax[enabled]")).toBe("true");
     expect(requests[0]?.body?.get("locale")).toBe("zh");
     expect(requests[0]?.body?.get("subscription_data[trial_period_days]")).toBe("14");
-    expect(requests[0]?.body?.get("integration_identifier")).toMatch(
-      /^checkout_override_[0-9a-f]{8}$/,
-    );
+    expect(requests[0]?.body?.get("integration_identifier")).toBe("checkout_override");
 
     const secondSession = await stripe.createCheckout({
       orderId: "ord_new_2",
@@ -1528,7 +1527,7 @@ describe("@paykeel/provider-stripe", () => {
     expect(requests[1]?.headers.get("Idempotency-Key")).toBe("paykeel:checkout:ord_new_2");
     expect(requests[1]?.body?.get("line_items[0][price_data][unit_amount]")).toBe("100");
     expect(requests[1]?.body?.get("line_items[0][quantity]")).toBe("2");
-    expect(requests[1]?.body?.get("integration_identifier")).toMatch(/^acme_pay_[0-9a-f]{8}$/);
+    expect(requests[1]?.body?.get("integration_identifier")).toBe("acme_pay");
 
     const expired = await stripe.closeOrder({ providerOrderId: "cs_close_1" });
     expect(expired.closed).toBe(true);
@@ -1562,7 +1561,7 @@ describe("@paykeel/provider-stripe", () => {
       requests
         .find((req) => req.method === "POST" && req.url.endsWith("/subscriptions/sub_new_1"))
         ?.headers.get("Idempotency-Key"),
-    ).toBe("paykeel:cancelSubscription:sub_new_1:period_end");
+    ).toBeNull();
 
     const immediate = await stripe.cancelSubscription({ subscriptionId: "sub_new_1" });
     expect(immediate.status).toBe("canceled");
@@ -1571,7 +1570,7 @@ describe("@paykeel/provider-stripe", () => {
       requests
         .find((req) => req.method === "DELETE" && req.url.endsWith("/subscriptions/sub_new_1"))
         ?.headers.get("Idempotency-Key"),
-    ).toBe("paykeel:cancelSubscription:sub_new_1:immediate");
+    ).toBeNull();
 
     const portal = await stripe.createPortalSession({
       customerId: "cus_1",
@@ -1581,7 +1580,7 @@ describe("@paykeel/provider-stripe", () => {
     const portalKey = requests
       .find((req) => req.url.endsWith("/v1/billing_portal/sessions"))
       ?.headers.get("Idempotency-Key");
-    expect(portalKey).toMatch(/^paykeel:portal:cus_1:[0-9a-f]{8}$/);
+    expect(portalKey).toBeNull();
 
     const callsBeforeValidation = fetchMock.mock.calls.length;
     await expect(
@@ -2178,5 +2177,287 @@ describe("@paykeel/provider-stripe", () => {
         rawBody,
       }),
     ).rejects.toMatchObject({ code: "signature_invalid", provider: "stripe" });
+  });
+
+  it("produces deterministic integration_identifier across separate instances, allows dots, and enforces 200-char limit", async () => {
+    const captured: string[] = [];
+    const makeFetch = () =>
+      vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {
+        const body = init?.body as URLSearchParams;
+        captured.push(body.get("integration_identifier") ?? "");
+        return jsonResponse({
+          id: "cs_retry_1",
+          url: `${LOCAL_BASE}/checkout/cs_retry_1`,
+          livemode: false,
+        });
+      });
+
+    const instanceA = createStripeProvider({
+      apiKey: TEST_KEY,
+      webhookSecret: WEBHOOK_SECRET,
+      fetch: makeFetch(),
+    });
+    const instanceB = createStripeProvider({
+      apiKey: TEST_KEY,
+      webhookSecret: WEBHOOK_SECRET,
+      fetch: makeFetch(),
+    });
+
+    await instanceA.createCheckout({
+      orderId: "ord_retry_1",
+      money: { amount: 1000, currency: "USD" },
+      subject: "Retry Test",
+      successUrl: `${LOCAL_BASE}/ok`,
+    });
+    await instanceB.createCheckout({
+      orderId: "ord_retry_1",
+      money: { amount: 1000, currency: "USD" },
+      subject: "Retry Test",
+      successUrl: `${LOCAL_BASE}/ok`,
+    });
+    expect(captured[0]).toBe("paykeel");
+    expect(captured[1]).toBe("paykeel");
+
+    const dottedA = createStripeProvider({
+      apiKey: TEST_KEY,
+      webhookSecret: WEBHOOK_SECRET,
+      integrationIdentifier: " acme.pay_v1-beta ",
+      fetch: makeFetch(),
+    });
+    const dottedB = createStripeProvider({
+      apiKey: TEST_KEY,
+      webhookSecret: WEBHOOK_SECRET,
+      integrationIdentifier: "acme.pay_v1-beta",
+      fetch: makeFetch(),
+    });
+    await dottedA.createCheckout({
+      orderId: "ord_dot_1",
+      money: { amount: 1000, currency: "USD" },
+      subject: "Dot Test",
+      successUrl: `${LOCAL_BASE}/ok`,
+    });
+    await dottedB.createCheckout({
+      orderId: "ord_dot_1",
+      money: { amount: 1000, currency: "USD" },
+      subject: "Dot Test",
+      successUrl: `${LOCAL_BASE}/ok`,
+    });
+    expect(captured[2]).toBe("acme.pay_v1-beta");
+    expect(captured[3]).toBe("acme.pay_v1-beta");
+
+    // 200-char identifier accepted; 201-char identifier rejected
+    expect(() =>
+      createStripeProvider({
+        apiKey: TEST_KEY,
+        webhookSecret: WEBHOOK_SECRET,
+        integrationIdentifier: "a".repeat(200),
+      }),
+    ).not.toThrow();
+    expect(() =>
+      createStripeProvider({
+        apiKey: TEST_KEY,
+        webhookSecret: WEBHOOK_SECRET,
+        integrationIdentifier: "a".repeat(201),
+      }),
+    ).toThrowError(expect.objectContaining({ code: "validation", provider: "stripe" }));
+    await expect(
+      instanceA.createCheckout({
+        orderId: "ord_too_long",
+        money: { amount: 1000, currency: "USD" },
+        subject: "Too Long",
+        successUrl: `${LOCAL_BASE}/ok`,
+        providerOptions: { stripe: { integrationIdentifier: "b".repeat(201) } },
+      }),
+    ).rejects.toMatchObject({ code: "validation", provider: "stripe" });
+  });
+
+  it("reports amount_due on unpaid/failed getOrder('in_...') and resolves 2-step invoice payment_intent latest_charge", async () => {
+    const requestedUrls: string[] = [];
+    const fetchMock = vi.fn(async (input: string | URL | Request) => {
+      const url = String(input);
+      requestedUrls.push(url);
+      if (url.includes("/v1/invoices/in_open_1")) {
+        expect(url).toContain("expand[]=payments.data.payment.payment_intent");
+        expect(url).not.toContain("latest_charge");
+        return jsonResponse({
+          id: "in_open_1",
+          status: "open",
+          amount_paid: 0,
+          amount_due: 2900,
+          total: 2900,
+          currency: "usd",
+          customer: "cus_open",
+          metadata: { order_id: "ord_open_1" },
+          livemode: false,
+        });
+      }
+      if (url.includes("/v1/invoices/in_uncollectible_1")) {
+        return jsonResponse({
+          id: "in_uncollectible_1",
+          status: "uncollectible",
+          amount_paid: 0,
+          amount_due: 2900,
+          total: 2900,
+          currency: "usd",
+          customer: "cus_fail",
+          metadata: { order_id: "ord_fail_1" },
+          livemode: false,
+        });
+      }
+      if (url.includes("/v1/invoices/in_two_step_1")) {
+        expect(url).toContain("expand[]=payments.data.payment.payment_intent");
+        expect(url).not.toContain("latest_charge");
+        return jsonResponse({
+          id: "in_two_step_1",
+          status: "paid",
+          amount_paid: 5000,
+          amount_due: 5000,
+          currency: "usd",
+          customer: "cus_two_step",
+          status_transitions: { paid_at: FIXED_NOW_SEC - 10 },
+          payments: {
+            data: [
+              {
+                payment: {
+                  payment_intent: {
+                    id: "pi_two_step_1",
+                    status: "succeeded",
+                    amount: 5000,
+                    currency: "usd",
+                    latest_charge: "ch_two_step_1",
+                  },
+                },
+              },
+            ],
+          },
+          metadata: { order_id: "ord_two_step_1" },
+          livemode: false,
+        });
+      }
+      if (url.includes("/v1/payment_intents/pi_two_step_1?expand[]=latest_charge")) {
+        return jsonResponse({
+          id: "pi_two_step_1",
+          status: "succeeded",
+          amount: 5000,
+          currency: "usd",
+          latest_charge: { id: "ch_two_step_1", amount_refunded: 1500 },
+          livemode: false,
+        });
+      }
+      throw new Error(`Unexpected Stripe URL: ${url}`);
+    });
+
+    const stripe = createStripeProvider({
+      apiKey: TEST_KEY,
+      webhookSecret: WEBHOOK_SECRET,
+      fetch: fetchMock,
+    });
+
+    const openOrder = await stripe.getOrder({ providerOrderId: "in_open_1" });
+    expect(openOrder.status).toBe("pending");
+    expect(openOrder.money).toEqual({ amount: 2900, currency: "USD" });
+
+    const uncollectibleOrder = await stripe.getOrder({ providerOrderId: "in_uncollectible_1" });
+    expect(uncollectibleOrder.status).toBe("failed");
+    expect(uncollectibleOrder.money).toEqual({ amount: 2900, currency: "USD" });
+
+    const twoStepOrder = await stripe.getOrder({ providerOrderId: "in_two_step_1" });
+    expect(twoStepOrder.status).toBe("partially_refunded");
+    expect(twoStepOrder.money).toEqual({ amount: 5000, currency: "USD" });
+    expect(twoStepOrder.refundedAmount).toBe(1500);
+    expect(
+      requestedUrls.some((u) =>
+        u.includes("/v1/payment_intents/pi_two_step_1?expand[]=latest_charge"),
+      ),
+    ).toBe(true);
+  });
+
+  it("omits Idempotency-Key by default on createPortalSession and cancelSubscription, sending it only when explicitly provided", async () => {
+    const seenKeys: Array<{ path: string; method: string; key: string | null }> = [];
+    const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(String(input));
+      const method = init?.method ?? "GET";
+      const headers = new Headers(init?.headers);
+      seenKeys.push({ path: url.pathname, method, key: headers.get("Idempotency-Key") });
+      if (url.pathname === "/v1/billing_portal/sessions") {
+        return jsonResponse({ url: `${LOCAL_BASE}/portal/session`, livemode: false });
+      }
+      if (url.pathname === "/v1/subscriptions/sub_idem_1" && method === "POST") {
+        return jsonResponse({
+          id: "sub_idem_1",
+          status: "active",
+          cancel_at_period_end: true,
+          livemode: false,
+        });
+      }
+      if (url.pathname === "/v1/subscriptions/sub_idem_1" && method === "DELETE") {
+        return jsonResponse({ id: "sub_idem_1", status: "canceled", livemode: false });
+      }
+      throw new Error(`Unexpected Stripe URL: ${url}`);
+    });
+
+    const stripe = createStripeProvider({
+      apiKey: TEST_KEY,
+      webhookSecret: WEBHOOK_SECRET,
+      fetch: fetchMock,
+    });
+
+    await stripe.createPortalSession({ customerId: "cus_1", returnUrl: `${LOCAL_BASE}/billing` });
+    await stripe.createPortalSession({
+      customerId: "cus_1",
+      returnUrl: `${LOCAL_BASE}/billing`,
+      idempotencyKey: "explicit-portal-key",
+    });
+    await stripe.cancelSubscription({ subscriptionId: "sub_idem_1", cancelAtPeriodEnd: true });
+    await stripe.cancelSubscription({
+      subscriptionId: "sub_idem_1",
+      cancelAtPeriodEnd: true,
+      idempotencyKey: "explicit-cancel-sched-key",
+    });
+    await stripe.cancelSubscription({ subscriptionId: "sub_idem_1" });
+    await stripe.cancelSubscription({
+      subscriptionId: "sub_idem_1",
+      idempotencyKey: "explicit-cancel-imm-key",
+    });
+
+    expect(seenKeys).toEqual([
+      { path: "/v1/billing_portal/sessions", method: "POST", key: null },
+      { path: "/v1/billing_portal/sessions", method: "POST", key: "explicit-portal-key" },
+      { path: "/v1/subscriptions/sub_idem_1", method: "POST", key: null },
+      { path: "/v1/subscriptions/sub_idem_1", method: "POST", key: "explicit-cancel-sched-key" },
+      { path: "/v1/subscriptions/sub_idem_1", method: "DELETE", key: null },
+      { path: "/v1/subscriptions/sub_idem_1", method: "DELETE", key: "explicit-cancel-imm-key" },
+    ]);
+  });
+
+  it("rejects unrecognized Stripe apiKey prefix without explicit mode and accepts it with explicit mode", () => {
+    expect(() =>
+      createStripeProvider({
+        apiKey: "custom_stripe_key_123",
+        webhookSecret: WEBHOOK_SECRET,
+      }),
+    ).toThrowError(
+      expect.objectContaining({
+        code: "validation",
+        provider: "stripe",
+        message: expect.stringContaining('Pass mode: "test" or "live" explicitly'),
+      }),
+    );
+
+    expect(() =>
+      createStripeProvider({
+        apiKey: "custom_stripe_key_123",
+        webhookSecret: WEBHOOK_SECRET,
+        mode: "test",
+      }),
+    ).not.toThrow();
+
+    expect(() =>
+      createStripeProvider({
+        apiKey: "custom_stripe_key_123",
+        webhookSecret: WEBHOOK_SECRET,
+        mode: "live",
+      }),
+    ).not.toThrow();
   });
 });

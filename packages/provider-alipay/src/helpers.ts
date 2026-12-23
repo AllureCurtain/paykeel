@@ -210,14 +210,16 @@ export function mapAlipayTradeStatus(rawStatus: string | undefined): OrderStatus
 export function mapAlipayWebhookType(
   tradeStatus: string | undefined,
   isRefundNotification: boolean,
+  acceptTradeFinished = false,
 ): WebhookEventType | undefined {
   if (isRefundNotification) {
     return "refund.succeeded";
   }
   switch (tradeStatus) {
     case "TRADE_SUCCESS":
-    case "TRADE_FINISHED":
       return "payment.succeeded";
+    case "TRADE_FINISHED":
+      return acceptTradeFinished ? "payment.succeeded" : undefined;
     case "TRADE_CLOSED":
       return "payment.closed";
     default:

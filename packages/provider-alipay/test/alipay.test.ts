@@ -1441,4 +1441,91 @@ PQvNrbw+IJlaIIu70+1fwUKhpWVxydsFjAEXIfdXQSo=
       }),
     ).rejects.toMatchObject({ code: "signature_invalid", provider: "alipay" });
   });
+
+  it("ignores TRADE_FINISHED webhooks by default, accepts when acceptTradeFinished=true, keeps getOrder succeeded, and trims V3 response signature headers", async () => {
+    const appKeys = await generateRsa2048PemPair();
+    const platformKeys = await generateRsa2048PemPair();
+
+    async function signTradeFinishedWebhook(): Promise<string> {
+      const params: Record<string, string> = {
+        app_id: APP_ID,
+        notify_id: "n_trade_finished_3m",
+        notify_time: "2026-09-15 12:30:00",
+        out_trade_no: "ord_finished_1",
+        trade_no: "2026_finished_1",
+        trade_status: "TRADE_FINISHED",
+        total_amount: "49.90",
+        sign_type: "RSA2",
+      };
+      const canonical = Object.entries(params)
+        .filter(([k, v]) => k !== "sign_type" && v.length > 0)
+        .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+        .map(([k, v]) => `${k}=${v}`)
+        .join("&");
+      const sign = await rsaSignSha256(platformKeys.privateKeyPem, canonical);
+      return new URLSearchParams({ ...params, sign }).toString();
+    }
+
+    const paddedSignatureFetch = vi.fn(async () => {
+      const rawBody = JSON.stringify({
+        out_trade_no: "ord_finished_1",
+        trade_no: "2026_finished_1",
+        trade_status: "TRADE_FINISHED",
+        total_amount: "49.90",
+        send_pay_date: "2026-06-15 12:30:00",
+      });
+      const timestamp = String(FIXED_NOW_MS);
+      const nonce = "resp-nonce-padded";
+      const sig = await rsaSignSha256(
+        platformKeys.privateKeyPem,
+        `${timestamp}\n${nonce}\n${rawBody}\n`,
+      );
+      return new Response(rawBody, {
+        status: 200,
+        headers: {
+          "Content-Type": "application/json",
+          "alipay-timestamp": `  ${timestamp}  `,
+          "alipay-nonce": `  ${nonce}  `,
+          "alipay-signature": `  ${sig}  `,
+        },
+      });
+    });
+
+    const defaultAlipay = createAlipayProvider({
+      appId: APP_ID,
+      privateKey: appKeys.privateKeyPem,
+      alipayPublicKey: platformKeys.publicKeyPem,
+      requireResponseSignature: true,
+      fetch: paddedSignatureFetch,
+      now: () => FIXED_NOW_MS,
+      nonce: () => FIXED_NONCE,
+    });
+
+    const finishedBody = await signTradeFinishedWebhook();
+
+    // Default: TRADE_FINISHED webhook throws unsupported so adapter ACKs 200 without double-crediting
+    await expect(
+      defaultAlipay.verifyAndParseWebhook({ headers: {}, rawBody: finishedBody }),
+    ).rejects.toMatchObject({ code: "unsupported", provider: "alipay" });
+
+    // getOrder still maps TRADE_FINISHED -> "succeeded", and padded V3 response signature headers verify cleanly
+    const finishedOrder = await defaultAlipay.getOrder({ orderId: "ord_finished_1" });
+    expect(finishedOrder.status).toBe("succeeded");
+    expect(finishedOrder.money).toEqual({ amount: 4990, currency: "CNY" });
+
+    // Opt-in: acceptTradeFinished: true emits payment.succeeded
+    const optInAlipay = createAlipayProvider({
+      appId: APP_ID,
+      privateKey: appKeys.privateKeyPem,
+      alipayPublicKey: platformKeys.publicKeyPem,
+      acceptTradeFinished: true,
+    });
+    const acceptedEvt = await optInAlipay.verifyAndParseWebhook({
+      headers: {},
+      rawBody: finishedBody,
+    });
+    expect(acceptedEvt.type).toBe("payment.succeeded");
+    expect(acceptedEvt.orderId).toBe("ord_finished_1");
+    expect(acceptedEvt.amount).toBe(4990);
+  });
 });
