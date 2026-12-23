@@ -84,8 +84,8 @@ jobs:
         if: steps.npm_auth.outputs.mode == 'token'
         uses: changesets/action@v2
         with:
-          version: pnpm run version-packages
-          publish: pnpm run release
+          version-script: pnpm run version-packages
+          publish-script: pnpm run release
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
@@ -96,8 +96,8 @@ jobs:
         if: steps.npm_auth.outputs.mode == 'oidc'
         uses: changesets/action@v2
         with:
-          version: pnpm run version-packages
-          publish: pnpm run release
+          version-script: pnpm run version-packages
+          publish-script: pnpm run release
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           NPM_CONFIG_PROVENANCE: "true"
@@ -106,6 +106,6 @@ jobs:
         if: steps.npm_auth.outputs.mode == 'disabled'
         uses: changesets/action@v2
         with:
-          version: pnpm run version-packages
+          version-script: pnpm run version-packages
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
