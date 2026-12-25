@@ -1,3 +1,4 @@
+import { PaymentError } from "@paykeel/core";
 import { bytesToBase64, rsaSignSha256, rsaVerifySha256 } from "@paykeel/core/internal";
 import { describe, expect, it, vi } from "vitest";
 import { createWechatPayProvider, WECHATPAY_CAPABILITIES } from "../src/index.js";
@@ -156,6 +157,20 @@ describe("@paykeel/provider-wechat", () => {
 
     await expect(wx.getSubscription({ subscriptionId: "sub_1" })).rejects.toMatchObject({
       code: "unsupported",
+    });
+    await expect(wx.resumeSubscription({ subscriptionId: "sub_1" })).rejects.toThrow(PaymentError);
+    await expect(wx.resumeSubscription({ subscriptionId: "sub_1" })).rejects.toMatchObject({
+      code: "unsupported",
+      provider: "wechat",
+    });
+    await expect(wx.updateSubscription({ subscriptionId: "sub_1", quantity: 2 })).rejects.toThrow(
+      PaymentError,
+    );
+    await expect(
+      wx.updateSubscription({ subscriptionId: "sub_1", quantity: 2 }),
+    ).rejects.toMatchObject({
+      code: "unsupported",
+      provider: "wechat",
     });
     await expect(
       wx.createPortalSession({ customerId: "cus_1", returnUrl: LOCAL_BASE }),

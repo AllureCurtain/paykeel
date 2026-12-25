@@ -51,6 +51,7 @@ import {
   rsaSignSha256,
   rsaVerifySha256,
 } from "../src/internal/webcrypto.js";
+import { compactProviders } from "../src/router.js";
 
 describe("@paykeel/core — money & currency safety", () => {
   it("accepts positive safe integers in minor units and normalizes ISO 4217 currency", () => {
@@ -288,6 +289,12 @@ describe("@paykeel/core — raw webhook extraction & non-retry HTTP safety", () 
       cancelSubscription: async () => {
         throw new Error("not used");
       },
+      resumeSubscription: async () => {
+        throw new Error("not used");
+      },
+      updateSubscription: async () => {
+        throw new Error("not used");
+      },
       createPortalSession: async () => {
         throw new Error("not used");
       },
@@ -298,6 +305,16 @@ describe("@paykeel/core — raw webhook extraction & non-retry HTTP safety", () 
 
     const client = createPaymentClient(validProvider);
     expect(client.name).toBe("stub");
+
+    const { resumeSubscription: _resume, ...missingResume } = validProvider;
+    expect(() => createPaymentClient(missingResume as unknown as PaymentProvider)).toThrowError(
+      expect.objectContaining({ code: "validation", provider: "stub" }),
+    );
+
+    const { updateSubscription: _update, ...missingUpdate } = validProvider;
+    expect(() => createPaymentClient(missingUpdate as unknown as PaymentProvider)).toThrowError(
+      expect.objectContaining({ code: "validation", provider: "stub" }),
+    );
   });
 
   it("rejects 4-octet ASN.1 DER lengths with MSB set without signed 32-bit overflow", () => {
@@ -1217,6 +1234,26 @@ describe("@paykeel/core — currency exponents, requestId tracking, safe seriali
         metadata: {},
         raw: {},
       }),
+      resumeSubscription: async (input) => ({
+        provider: name,
+        subscriptionId: input.subscriptionId,
+        status: "active",
+        cancelAtPeriodEnd: false,
+        metadata: {},
+        raw: {},
+      }),
+      updateSubscription: async (input) => ({
+        provider: name,
+        subscriptionId: input.subscriptionId,
+        status: "active",
+        cancelAtPeriodEnd: false,
+        metadata: input.metadata ?? {},
+        raw: {
+          productId: input.productId,
+          quantity: input.quantity,
+          prorationBehavior: input.prorationBehavior,
+        },
+      }),
       createPortalSession: async () => ({
         provider: name,
         url: `https://${name}.test/portal`,
@@ -1328,6 +1365,24 @@ describe("@paykeel/core — currency exponents, requestId tracking, safe seriali
     ).toBe(true);
     expect(
       (
+        await router.resumeSubscription("stripe", {
+          subscriptionId: "sub_1",
+        })
+      ).cancelAtPeriodEnd,
+    ).toBe(false);
+    expect(
+      (
+        await router.updateSubscription("stripe", {
+          subscriptionId: "sub_1",
+          productId: "price_pro",
+          quantity: 3,
+          prorationBehavior: "create_prorations",
+          metadata: { seat: "3" },
+        })
+      ).metadata,
+    ).toEqual({ seat: "3" });
+    expect(
+      (
         await router.createPortalSession("stripe", {
           customerId: "cus_1",
           returnUrl: "https://a.test",
@@ -1337,5 +1392,47 @@ describe("@paykeel/core — currency exponents, requestId tracking, safe seriali
     expect(
       (await router.verifyAndParseWebhook("alipay", { headers: {}, rawBody: "{}" })).provider,
     ).toBe("alipay");
+
+    // listChannels() returns frozen descriptors in registration order
+    const channels = router.listChannels();
+    expect(Object.isFrozen(channels)).toBe(true);
+    expect(channels).toHaveLength(2);
+    expect(Object.isFrozen(channels[0])).toBe(true);
+    expect(Object.isFrozen(channels[1])).toBe(true);
+    expect(channels[0]).toEqual({
+      key: "stripe",
+      provider: "stripe",
+      capabilities: stripeStub.capabilities,
+    });
+    expect(channels[1]).toEqual({
+      key: "alipay",
+      provider: "alipay",
+      capabilities: alipayStub.capabilities,
+    });
+
+    // compactProviders() strips disabled entries and composes with createPaymentRouter()
+    const compacted = compactProviders({
+      " stripe ": stripeStub,
+      creem: undefined,
+      wechat: null,
+      alipay: false,
+    });
+    expect(Object.keys(compacted)).toEqual(["stripe"]);
+    const compactedRouter = createPaymentRouter(compacted);
+    expect(compactedRouter.defaultProvider).toBe("stripe");
+    expect(compactedRouter.listChannels().map((c) => c.key)).toEqual(["stripe"]);
+
+    expect(() => compactProviders(null as unknown as Record<string, PaymentProvider>)).toThrowError(
+      expect.objectContaining({ code: "validation" }),
+    );
+    expect(() => compactProviders([] as unknown as Record<string, PaymentProvider>)).toThrowError(
+      expect.objectContaining({ code: "validation" }),
+    );
+    expect(() => compactProviders({ "   ": stripeStub })).toThrowError(
+      expect.objectContaining({ code: "validation" }),
+    );
+    expect(() => compactProviders({ stripe: undefined, " stripe ": stripeStub })).toThrowError(
+      expect.objectContaining({ code: "validation" }),
+    );
   });
 });

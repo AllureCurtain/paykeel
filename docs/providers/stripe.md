@@ -13,7 +13,7 @@
      - **Charges**：读（展开 `latest_charge`、退款目标与已退金额）
      - **Invoices**：读（订阅首付与 `in_...` 查单/退款解析）
      - **Refunds**：读/写（`refund`、`getRefund`）
-     - **Subscriptions**：读/写（`getSubscription`、`cancelSubscription`）
+     - **Subscriptions**：读/写（`getSubscription`、`cancelSubscription`、`resumeSubscription`、`updateSubscription`）
      - **Customers**：读/写（`createPortalSession` 及订阅客户解析）
      - **Billing Portal Sessions**：写（`createPortalSession`）
    - 生产与测试请使用**独立的 Stripe Sandboxes**（`https://dashboard.stripe.com/sandboxes`）而非共享旧 Test Mode 数据，避免测试数据/Webhook 与生产配置混淆。
@@ -56,8 +56,13 @@ const stripe = createPaymentClient(
   - `providerOptions.stripe` 支持且仅支持：`trialDays`（正整数，仅订阅模式，映射 `subscription_data.trial_period_days`）、`allowPromotionCodes`（布尔，映射 `allow_promotion_codes`）、`automaticTax`（布尔，映射 `automatic_tax: { enabled }`，启用前请核对税务注册地）、`invoiceCreation`（布尔，仅单次付款模式，映射 `invoice_creation: { enabled }` 以自动开具 PDF 发票）、`locale`（非空字符串）、`integrationIdentifier`（按单覆盖静态标识，不追加随机后缀，<=200 字符且仅限 `[A-Za-z0-9_.-]`）。未知键会被白名单校验拒绝。
 - **幂等保护（核心写操作自动生成 + 255 字节上限）**：
   - 自动默认幂等键**仅应用于**：`createCheckout` -> `paykeel:checkout:${orderId}`、`refund` -> `paykeel:refund:${refundId}`、`closeOrder` -> `paykeel:closeOrder:${id}`。
-  - `createPortalSession` 与 `cancelSubscription` **不会自动合成默认幂等键**（避免 24 小时内返回已过期的 Billing Portal 会话，或吞掉取消后又恢复的二次取消请求）；调用方仍可按需显式传入 `idempotencyKey`。
+  - `createPortalSession`、`cancelSubscription`、`resumeSubscription` 与 `updateSubscription` **不会自动合成默认幂等键**（避免 24 小时内返回已过期的 Billing Portal 会话，或吞掉取消后又恢复的重复生命周期变更）；调用方仍可按需显式传入 `idempotencyKey`。
   - 所有写操作的显式 `idempotencyKey` 均会校验为非空字符串且不超过 Stripe 的 **255 UTF-8 字节**限制。
+- **订阅恢复与升降配（`resumeSubscription` / `updateSubscription`）**：
+  - `resumeSubscription({ subscriptionId, idempotencyKey? })`：调用 `POST /v1/subscriptions/{id}` 设置 `cancel_at_period_end: false`，撤销期末取消并恢复续费。
+  - `updateSubscription({ subscriptionId, productId?, quantity?, subscriptionItemId?, prorationBehavior?, metadata?, idempotencyKey? })`：支持变更 Price ID（`productId`）、席位数量（`quantity`）、按比例计费策略（`prorationBehavior`: `"create_prorations" | "always_invoice" | "none"` 映射为 `proration_behavior`）及 `metadata`，以单次原子 `POST /v1/subscriptions/{id}` 提交。
+  - 当传入 `productId` 或 `quantity` 且省略 `subscriptionItemId` 时，SDK 会先调用 `GET /v1/subscriptions/{id}` 自动解析唯一的 `si_...` 条目；若订阅包含多个 item 则抛出 `validation` 要求显式传入 `subscriptionItemId`。若已传入 `subscriptionItemId` 或仅更新 `metadata`，则直接跳过 `GET` 请求。
+- **离线配置诊断（`diagnoseStripeConfig`）**：可从 `paykeel` 或 `paykeel/core` 调用 `diagnoseStripeConfig(config)` 在启动前零网络预检配置——检查 `apiKey` 前缀（`rk_*` 通过、`sk_*` 告警建议使用最小权限受限密钥）、`mode` 与密钥前缀一致性、`webhookSecret`（`whsec_` 前缀）、`baseUrl` 与 `integrationIdentifier`。
 - **查单与关单兼容**：
   - `getOrder` 支持 `cs_...`（Checkout Session）、`pi_...`（PaymentIntent）与 `in_...`（Invoice）；`closeOrder` 支持 `cs_...` 与 `pi_...`。
   - 同时兼容 `basil`+ 新版 Invoice（`invoice.payments.data[].payment.payment_intent` / `.charge`）与旧版顶层 `invoice.payment_intent` / `invoice.charge` 双路径解析；必要时会对订阅/发票单补发 `GET /v1/invoices/{id}?expand[]=payments.data.payment.payment_intent`（严格遵守 Stripe 最多 4 层 expand 限制），并在需要时再请求 `GET /v1/payment_intents/{id}?expand[]=latest_charge`。

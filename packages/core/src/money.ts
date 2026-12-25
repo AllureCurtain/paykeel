@@ -127,3 +127,130 @@ export function normalizeMoney(money: Money, options: AssertAmountOptions = {}):
     currency: normalizeCurrency(money.currency, options.provider),
   };
 }
+
+const MAJOR_AMOUNT_RE = /^[+-]?\d+(?:\.\d+)?$/;
+const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
+
+/**
+ * Parses a human-readable major-unit decimal string (e.g. `"19.90"` for USD, `"1000"` for JPY,
+ * `"1.250"` for KWD) into an exact integer minor-unit {@link Money} object without using
+ * floating-point arithmetic.
+ */
+export function parseMoney(
+  majorAmount: string,
+  currency: string,
+  options: AssertAmountOptions = {},
+): Money {
+  const { allowZero = false, fieldName = "amount", provider } = options;
+
+  if (typeof majorAmount !== "string") {
+    throw new PaymentError({
+      code: "validation",
+      provider,
+      message: `Invalid ${fieldName}: major-unit amount must be a decimal string.`,
+    });
+  }
+
+  const trimmed = majorAmount.trim();
+  if (!MAJOR_AMOUNT_RE.test(trimmed)) {
+    throw new PaymentError({
+      code: "validation",
+      provider,
+      message: `Invalid ${fieldName} ("${majorAmount}"): expected a plain decimal string (e.g. "19.90") without commas, currency symbols, or scientific notation.`,
+    });
+  }
+
+  const normalizedCurrency = normalizeCurrency(currency, provider);
+  const exponent = getCurrencyExponent(normalizedCurrency, provider);
+
+  const isNegative = trimmed.startsWith("-");
+  const unsigned = isNegative || trimmed.startsWith("+") ? trimmed.slice(1) : trimmed;
+  const dotIndex = unsigned.indexOf(".");
+  const integerPart = dotIndex === -1 ? unsigned : unsigned.slice(0, dotIndex);
+  const fractionPart = dotIndex === -1 ? "" : unsigned.slice(dotIndex + 1);
+
+  if (fractionPart.length > exponent) {
+    throw new PaymentError({
+      code: "validation",
+      provider,
+      message: `Invalid ${fieldName} ("${majorAmount}"): ${normalizedCurrency} supports at most ${exponent} decimal place${exponent === 1 ? "" : "s"}, got ${fractionPart.length}.`,
+    });
+  }
+
+  const paddedFraction = exponent === 0 ? "" : fractionPart.padEnd(exponent, "0");
+  const unsignedMinor = BigInt(`${integerPart}${paddedFraction}`);
+
+  if (isNegative && unsignedMinor > 0n) {
+    throw new PaymentError({
+      code: "validation",
+      provider,
+      message: `Invalid ${fieldName} ("${majorAmount}"): must be ${allowZero ? "greater than or equal to 0" : "a positive amount greater than 0"}.`,
+    });
+  }
+
+  if (unsignedMinor > MAX_SAFE_BIGINT) {
+    throw new PaymentError({
+      code: "validation",
+      provider,
+      message: `Invalid ${fieldName} ("${majorAmount}"): minor-unit value exceeds Number.MAX_SAFE_INTEGER.`,
+    });
+  }
+
+  const amount = assertMinorUnitAmount(Number(unsignedMinor), options);
+  return {
+    amount,
+    currency: normalizedCurrency,
+  };
+}
+
+/**
+ * Formats an integer minor-unit {@link Money} value into a canonical major-unit decimal string
+ * using pure integer string math (e.g. `{ amount: 1990, currency: "USD" }` -> `"19.90"`,
+ * `{ amount: 100, currency: "JPY" }` -> `"100"`, `{ amount: 50, currency: "KWD" }` -> `"0.050"`).
+ */
+export function formatMinorUnits(money: Money, options: AssertAmountOptions = {}): string {
+  const normalized = normalizeMoney(money, options);
+  const exponent = getCurrencyExponent(normalized.currency, options.provider);
+  const digits = String(normalized.amount);
+
+  if (exponent === 0) {
+    return digits;
+  }
+
+  const padded = digits.padStart(exponent + 1, "0");
+  const splitIndex = padded.length - exponent;
+  return `${padded.slice(0, splitIndex)}.${padded.slice(splitIndex)}`;
+}
+
+export interface FormatMoneyOptions {
+  locale?: string;
+  currencyDisplay?: "symbol" | "narrowSymbol" | "code" | "name";
+  allowZero?: boolean;
+  provider?: string;
+}
+
+/**
+ * Formats an integer minor-unit {@link Money} value into a localized currency display string
+ * using Web Standard `Intl.NumberFormat` while preserving exact decimal digits.
+ */
+export function formatMoney(money: Money, options: FormatMoneyOptions = {}): string {
+  const normalized = normalizeMoney(money, {
+    allowZero: options.allowZero,
+    provider: options.provider,
+  });
+  const exponent = getCurrencyExponent(normalized.currency, options.provider);
+  const decimalString = formatMinorUnits(normalized, {
+    allowZero: options.allowZero,
+    provider: options.provider,
+  });
+
+  const formatter = new Intl.NumberFormat(options.locale ?? "en-US", {
+    style: "currency",
+    currency: normalized.currency,
+    currencyDisplay: options.currencyDisplay,
+    minimumFractionDigits: exponent,
+    maximumFractionDigits: exponent,
+  });
+
+  return formatter.format(decimalString as unknown as number);
+}

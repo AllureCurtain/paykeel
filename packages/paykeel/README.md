@@ -8,8 +8,10 @@ Edge-native, zero-Node-dependency TypeScript unified payment SDK built exclusive
 
 - **Global providers:** Stripe (`paykeel/stripe`), Creem (`paykeel/creem`)
 - **China direct providers:** Alipay OpenAPI V3 (`paykeel/alipay`), WeChat Pay APIv3 (`paykeel/wechat`)
-- **Framework webhook adapters:** Web Standard, Hono, TanStack Start, Next.js App Router (`paykeel/adapters`)
-- **Offline testing & AI Agent harness:** `MockProvider` + signed WebCrypto webhook generator (`paykeel/testing`)
+- **Framework webhook adapters:** Web Standard, Hono, TanStack Start, Next.js App Router, Node.js / Express / Fastify (`paykeel/adapters`)
+- **Zero-sandbox local testing & AI Agent harness:** `MockProvider` + visual Mock Checkout simulator (`createMockCheckoutServer`) + signed WebCrypto webhook generator (`paykeel/testing`)
+
+New to Paykeel? Start with the [15-Minute Integration Guide](docs/guides/integration.md) or explore the [Next.js App Router example](examples/nextjs-app-router) and [Cloudflare Worker example](examples/cloudflare-worker).
 
 ## Installation
 
@@ -35,10 +37,12 @@ The umbrella `paykeel` package exposes tree-shakeable subpaths (`paykeel/core`, 
    | `4`      | `CLF`, `UYW`                                                                                                          | `{ amount: 10000, currency: "CLF" }` = `1.0000 CLF`                                                 |
 
    ```ts
-   import { CURRENCY_EXPONENTS, getCurrencyExponent } from "paykeel";
+   import { CURRENCY_EXPONENTS, formatMinorUnits, formatMoney, getCurrencyExponent, parseMoney } from "paykeel";
    getCurrencyExponent("JPY"); // 0
    getCurrencyExponent("KWD"); // 3
-   getCurrencyExponent("USD"); // 2
+   parseMoney("19.99", "USD"); // { amount: 1999, currency: "USD" }
+   formatMoney({ amount: 1999, currency: "USD" }); // "$19.99"
+   formatMinorUnits({ amount: 1000, currency: "KWD" }); // "1.000"
    ```
 
 3. **Explicit Capability Gating:** Every provider exposes a frozen `capabilities` matrix; unsupported operations fail deterministically with `PaymentError` (`code === "unsupported"`).
@@ -47,9 +51,15 @@ The umbrella `paykeel` package exposes tree-shakeable subpaths (`paykeel/core`, 
 
 ## Provider Extensions, Multi-Provider Routing & Key Rotation
 
-- **Multi-provider routing (`createPaymentRouter` & `createWebhookRouter`):**
-  - `createPaymentRouter({ stripe, creem, alipay, wechat }, { defaultProvider: "stripe" })` from `paykeel` / `paykeel/core` validates every registered provider, exposes `.capabilities(provider?)`, and dispatches `createCheckout`, `getOrder`, `closeOrder`, `refund`, `getRefund`, `getSubscription`, `cancelSubscription`, `createPortalSession`, and `verifyAndParseWebhook` by provider key.
-  - `createWebhookRouter`, `createHonoWebhookRouter`, `createTanStackWebhookRouter`, and `createNextWebhookRouter` from `paykeel/adapters` mount dynamic `/webhooks/:provider` endpoints while preserving each gateway's native ACK format (`"success"` for Alipay, `{ code: "SUCCESS", message: "OK" }` for WeChat Pay, `{ received: true }` for Stripe/Creem).
+- **Multi-provider routing (`createPaymentRouter`, `compactProviders` & `createWebhookRouter`):**
+  - `createPaymentRouter(compactProviders({ stripe, creem, alipay, wechat }), { defaultProvider: "stripe" })` from `paykeel` / `paykeel/core` strips unconfigured (`undefined`/`null`) providers, validates every registered provider, exposes `.capabilities(provider?)` and `.listChannels()` (for driving checkout UIs), and dispatches `createCheckout`, `getOrder`, `closeOrder`, `refund`, `getRefund`, `getSubscription`, `cancelSubscription`, `resumeSubscription`, `updateSubscription`, `createPortalSession`, and `verifyAndParseWebhook` by provider key.
+  - `createWebhookRouter`, `createHonoWebhookRouter`, `createTanStackWebhookRouter`, `createNextWebhookRouter`, and `createNodeWebhookRouter` (plus `createNodeWebhookHandler` for Express/Fastify — pure Web Standard, zero `node:*`/`Buffer`, with `express.json()` consumed-stream detection) from `paykeel/adapters` mount dynamic `/webhooks/:provider` endpoints while preserving each gateway's native ACK format (`"success"` for Alipay, `{ code: "SUCCESS", message: "OK" }` for WeChat Pay, `{ received: true }` for Stripe/Creem).
+- **Typed webhook event dispatcher (`createWebhookEventDispatcher`):**
+  - Dispatch all 11 narrowed webhook event types cleanly with `createWebhookEventDispatcher(handlers)` / `dispatchWebhookEvent(event, handlers)` from `paykeel` / `paykeel/core`, and distinguish subscription payments from one-time payments via `isSubscriptionPaymentEvent(event)`.
+- **Offline config diagnostics (`diagnose*Config` & `verifyRsaKeyPair`):**
+  - Run `diagnoseStripeConfig`, `diagnoseCreemConfig`, `diagnoseAlipayConfig`, `diagnoseWechatConfig`, and `verifyRsaKeyPair` at startup with zero network calls to catch key-prefix, `mode`, PEM, or URL misconfigurations before live traffic hits.
+- **Zero-sandbox local visual checkout (`createMockCheckoutServer`):**
+  - Mount `createMockCheckoutServer` from `paykeel/testing` in local dev to render an interactive HTML checkout page (`GET /checkout/:orderId`) and trigger signed `complete`, `fail`, `expire`, `replay`, `refund`, `dispute`, and `fraud` webhooks directly against your real local webhook handler.
 - **Zero-downtime secret & public key rotation:**
   - `StripeProviderConfig.webhookSecret`, `CreemProviderConfig.webhookSecret`, `AlipayProviderConfig.alipayPublicKey` (both synchronous V3 `alipay-signature` responses and asynchronous RSA2 webhooks), and `MockProviderOptions.webhookSecret` accept `string | readonly string[]` (`[currentKey, previousKey]`); WeChat Pay supports `additionalPublicKeys`.
 - **Typed `providerOptions` escape hatch (whitelist-validated):**
@@ -64,16 +74,17 @@ The umbrella `paykeel` package exposes tree-shakeable subpaths (`paykeel/core`, 
 
 ## Provider Capability Matrix
 
-| Capability             | Stripe (`paykeel/stripe`) | Creem (`paykeel/creem`) | Alipay V3 (`paykeel/alipay`) | WeChat Pay V3 (`paykeel/wechat`) |
-| ---------------------- | ------------------------- | ----------------------- | ---------------------------- | -------------------------------- |
-| `checkoutModes`        | `redirect`                | `redirect`              | `qrcode`, `redirect`         | `qrcode`, `jsapi`, `h5`          |
-| `oneTimePayment`       | Yes                       | Yes                     | Yes                          | Yes                              |
-| `subscription`         | Yes                       | Yes                     | No (`unsupported`)           | No (`unsupported`)               |
-| `customerPortal`       | Yes                       | Yes                     | No (`unsupported`)           | No (`unsupported`)               |
-| `refund` / `getRefund` | Yes                       | No (`unsupported`)      | Yes                          | Yes                              |
-| `closeOrder`           | Yes                       | No (`unsupported`)      | Yes                          | Yes                              |
-| `quantity > 1`         | Yes                       | Yes                     | No (`validation`)            | No (`validation`)                |
-| `webhookVerify`        | `hmac-sha256`             | `hmac-sha256`           | `rsa-sha256`                 | `rsa-sha256+aes-256-gcm`         |
+| Capability                                  | Stripe (`paykeel/stripe`) | Creem (`paykeel/creem`) | Alipay V3 (`paykeel/alipay`) | WeChat Pay V3 (`paykeel/wechat`) |
+| ------------------------------------------- | ------------------------- | ----------------------- | ---------------------------- | -------------------------------- |
+| `checkoutModes`                             | `redirect`                | `redirect`              | `qrcode`, `redirect`         | `qrcode`, `jsapi`, `h5`          |
+| `oneTimePayment`                            | Yes                       | Yes                     | Yes                          | Yes                              |
+| `subscription`                              | Yes                       | Yes                     | No (`unsupported`)           | No (`unsupported`)               |
+| `resumeSubscription` / `updateSubscription` | Yes                       | Yes                     | No (`unsupported`)           | No (`unsupported`)               |
+| `customerPortal`                            | Yes                       | Yes                     | No (`unsupported`)           | No (`unsupported`)               |
+| `refund` / `getRefund`                      | Yes                       | No (`unsupported`)      | Yes                          | Yes                              |
+| `closeOrder`                                | Yes                       | No (`unsupported`)      | Yes                          | Yes                              |
+| `quantity > 1`                              | Yes                       | Yes                     | No (`validation`)            | No (`validation`)                |
+| `webhookVerify`                             | `hmac-sha256`             | `hmac-sha256`           | `rsa-sha256`                 | `rsa-sha256+aes-256-gcm`         |
 
 ## Quickstart
 
@@ -131,13 +142,15 @@ paykeel/
 │   ├── provider-creem/   # @paykeel/provider-creem — Pure fetch + HMAC-SHA256 Creem REST provider
 │   ├── provider-alipay/  # @paykeel/provider-alipay — Pure fetch + RSA2 Alipay OpenAPI V3 provider
 │   ├── provider-wechat/  # @paykeel/provider-wechat — Pure fetch + RSA-SHA256 + AES-256-GCM WeChat Pay APIv3 provider
-│   ├── adapters/         # @paykeel/adapters — Zero-dep Web Standard / Hono / TanStack Start / Next.js webhook helpers
-│   ├── testing/          # @paykeel/testing — Offline MockProvider & HMAC webhook signer
+│   ├── adapters/         # @paykeel/adapters — Zero-dep Web Standard / Hono / TanStack Start / Next.js / Node.js (Express/Fastify) webhook helpers
+│   ├── testing/          # @paykeel/testing — Offline MockProvider, createMockCheckoutServer visual simulator & HMAC webhook signer
 │   └── paykeel/          # paykeel — Tree-shakeable aggregator (./core, ./stripe, ./creem, ./alipay, ./wechat, ./adapters, ./testing)
 ├── examples/
-│   └── cloudflare-worker/ # Zero-nodejs_compat Cloudflare Worker + Hono + Valibot + D1 atomic ledger example (schema.sql included)
+│   ├── cloudflare-worker/ # Zero-nodejs_compat Cloudflare Worker + Hono + Valibot + D1 atomic ledger example (schema.sql included)
+│   └── nextjs-app-router/ # Next.js App Router multi-provider checkout + webhook + local Mock Checkout simulator example
 ├── docs/
 │   ├── guides/
+│   │   ├── integration.md
 │   │   ├── cloudflare-waf.md
 │   │   └── sandbox-testing.md
 │   └── providers/{stripe,creem,alipay,wechat}.md

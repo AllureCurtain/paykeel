@@ -22,9 +22,12 @@ import {
   type PaymentOrder,
   type PaymentProvider,
   type PortalSession,
+  type ProrationBehavior,
   type RefundInput,
   type RefundResult,
+  type ResumeSubscriptionInput,
   type Subscription,
+  type UpdateSubscriptionInput,
   type WebhookInput,
 } from "@paykeel/core";
 import {
@@ -61,6 +64,30 @@ import { verifyAndParseCreemWebhook } from "./webhook.js";
 
 const LIVE_API_BASE = "https://api.creem.io";
 const TEST_API_BASE = "https://test-api.creem.io";
+
+type CreemUpdateBehavior = "proration-charge-immediately" | "proration-charge" | "proration-none";
+
+function mapCreemProrationBehavior(
+  prorationBehavior: ProrationBehavior | undefined,
+): CreemUpdateBehavior | undefined {
+  if (prorationBehavior === undefined) {
+    return undefined;
+  }
+  switch (prorationBehavior) {
+    case "always_invoice":
+      return "proration-charge-immediately";
+    case "create_prorations":
+      return "proration-charge";
+    case "none":
+      return "proration-none";
+    default:
+      throw new PaymentError({
+        code: "validation",
+        provider: CREEM_PROVIDER_NAME,
+        message: `Invalid prorationBehavior "${String(prorationBehavior)}". Expected "create_prorations", "always_invoice", or "none".`,
+      });
+  }
+}
 
 export const CREEM_CAPABILITIES = freezeCapabilities({
   checkoutModes: ["redirect"],
@@ -557,6 +584,160 @@ export function createCreemProvider(config: CreemProviderConfig): PaymentProvide
             code: "provider_error",
             provider: CREEM_PROVIDER_NAME,
             message: "Creem cancelSubscription response did not include an id.",
+            requestId,
+            raw: data,
+          });
+        }
+        return normalizeCreemSubscription(data, requestId);
+      },
+
+      async resumeSubscription(input: ResumeSubscriptionInput): Promise<Subscription> {
+        assertCapability(CREEM_PROVIDER_NAME, CREEM_CAPABILITIES.subscription, "subscription");
+        const subId = trimString(input.subscriptionId);
+        if (!subId) {
+          throw new PaymentError({
+            code: "validation",
+            provider: CREEM_PROVIDER_NAME,
+            message: "subscriptionId is required for Creem resumeSubscription().",
+          });
+        }
+
+        const { data, requestId } = await requestCreem({
+          method: "POST",
+          path: `/v1/subscriptions/${encodeURIComponent(subId)}/resume`,
+          operation: "write",
+          body: {},
+        });
+        if (!asString(data.id)) {
+          throw new PaymentError({
+            code: "provider_error",
+            provider: CREEM_PROVIDER_NAME,
+            message: "Creem resumeSubscription response did not include an id.",
+            requestId,
+            raw: data,
+          });
+        }
+        return normalizeCreemSubscription(data, requestId);
+      },
+
+      async updateSubscription(input: UpdateSubscriptionInput): Promise<Subscription> {
+        assertCapability(CREEM_PROVIDER_NAME, CREEM_CAPABILITIES.subscription, "subscription");
+        const subId = trimString(input.subscriptionId);
+        if (!subId) {
+          throw new PaymentError({
+            code: "validation",
+            provider: CREEM_PROVIDER_NAME,
+            message: "subscriptionId is required for Creem updateSubscription().",
+          });
+        }
+
+        if (input.metadata !== undefined) {
+          throw new PaymentError({
+            code: "unsupported",
+            provider: CREEM_PROVIDER_NAME,
+            message:
+              "Creem updateSubscription() does not support updating subscription metadata directly.",
+          });
+        }
+
+        const productId = trimString(input.productId);
+        const quantity =
+          input.quantity !== undefined
+            ? validateQuantity(input.quantity, CREEM_PROVIDER_NAME)
+            : undefined;
+        const subscriptionItemId = trimString(input.subscriptionItemId);
+        const updateBehavior = mapCreemProrationBehavior(input.prorationBehavior);
+
+        if (!productId && quantity === undefined) {
+          throw new PaymentError({
+            code: "validation",
+            provider: CREEM_PROVIDER_NAME,
+            message:
+              "At least one of productId or quantity is required for Creem updateSubscription().",
+          });
+        }
+
+        if (productId && quantity !== undefined) {
+          throw new PaymentError({
+            code: "validation",
+            provider: CREEM_PROVIDER_NAME,
+            message:
+              "Creem requires separate calls for plan upgrade (productId) and seat quantity update (quantity) because they target distinct endpoints.",
+          });
+        }
+
+        if (productId) {
+          const { data, requestId } = await requestCreem({
+            method: "POST",
+            path: `/v1/subscriptions/${encodeURIComponent(subId)}/upgrade`,
+            operation: "write",
+            body: {
+              product_id: productId,
+              ...(updateBehavior ? { update_behavior: updateBehavior } : {}),
+            },
+          });
+          if (!asString(data.id)) {
+            throw new PaymentError({
+              code: "provider_error",
+              provider: CREEM_PROVIDER_NAME,
+              message: "Creem updateSubscription response did not include an id.",
+              requestId,
+              raw: data,
+            });
+          }
+          return normalizeCreemSubscription(data, requestId);
+        }
+
+        let itemId = subscriptionItemId;
+        if (!itemId) {
+          const { data: currentSub, requestId: fetchRequestId } = await requestCreem({
+            method: "GET",
+            path: `/v1/subscriptions?subscription_id=${encodeURIComponent(subId)}`,
+            operation: "read",
+          });
+          if (Array.isArray(currentSub.items)) {
+            if (currentSub.items.length > 1) {
+              throw new PaymentError({
+                code: "validation",
+                provider: CREEM_PROVIDER_NAME,
+                message:
+                  "Creem subscription has multiple items; specify subscriptionItemId explicitly to update quantity.",
+                requestId: fetchRequestId,
+              });
+            }
+            if (currentSub.items.length === 1 && isRecord(currentSub.items[0])) {
+              itemId = asString(currentSub.items[0].id);
+            }
+          }
+          if (!itemId && isRecord(currentSub.item)) {
+            itemId = asString(currentSub.item.id);
+          }
+          if (!itemId) {
+            throw new PaymentError({
+              code: "provider_error",
+              provider: CREEM_PROVIDER_NAME,
+              message:
+                "Creem subscription response did not include a resolvable subscription item id.",
+              requestId: fetchRequestId,
+              raw: currentSub,
+            });
+          }
+        }
+
+        const { data, requestId } = await requestCreem({
+          method: "POST",
+          path: `/v1/subscriptions/${encodeURIComponent(subId)}`,
+          operation: "write",
+          body: {
+            items: [{ id: itemId, units: quantity }],
+            ...(updateBehavior ? { update_behavior: updateBehavior } : {}),
+          },
+        });
+        if (!asString(data.id)) {
+          throw new PaymentError({
+            code: "provider_error",
+            provider: CREEM_PROVIDER_NAME,
+            message: "Creem updateSubscription response did not include an id.",
             requestId,
             raw: data,
           });

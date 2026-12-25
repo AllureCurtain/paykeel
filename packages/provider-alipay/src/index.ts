@@ -25,7 +25,9 @@ import {
   type RefundInput,
   type RefundResult,
   type RefundStatus,
+  type ResumeSubscriptionInput,
   type Subscription,
+  type UpdateSubscriptionInput,
   type WebhookInput,
 } from "@paykeel/core";
 import {
@@ -823,6 +825,24 @@ export function createAlipayProvider(config: AlipayProviderConfig): PaymentProvi
       },
 
       async cancelSubscription(_input: CancelSubscriptionInput): Promise<Subscription> {
+        assertCapability(ALIPAY_PROVIDER_NAME, ALIPAY_CAPABILITIES.subscription, "subscription");
+        throw new PaymentError({
+          code: "unsupported",
+          provider: ALIPAY_PROVIDER_NAME,
+          message: "Unsupported.",
+        });
+      },
+
+      async resumeSubscription(_input: ResumeSubscriptionInput): Promise<Subscription> {
+        assertCapability(ALIPAY_PROVIDER_NAME, ALIPAY_CAPABILITIES.subscription, "subscription");
+        throw new PaymentError({
+          code: "unsupported",
+          provider: ALIPAY_PROVIDER_NAME,
+          message: "Unsupported.",
+        });
+      },
+
+      async updateSubscription(_input: UpdateSubscriptionInput): Promise<Subscription> {
         assertCapability(ALIPAY_PROVIDER_NAME, ALIPAY_CAPABILITIES.subscription, "subscription");
         throw new PaymentError({
           code: "unsupported",

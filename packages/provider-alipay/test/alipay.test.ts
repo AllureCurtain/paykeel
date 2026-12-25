@@ -1,3 +1,4 @@
+import { PaymentError } from "@paykeel/core";
 import { bytesToBase64, rsaSignSha256, rsaVerifySha256 } from "@paykeel/core/internal";
 import { describe, expect, it, vi } from "vitest";
 import {
@@ -95,6 +96,22 @@ describe("@paykeel/provider-alipay", () => {
     });
     await expect(alipay.cancelSubscription({ subscriptionId: "sub_1" })).rejects.toMatchObject({
       code: "unsupported",
+    });
+    await expect(alipay.resumeSubscription({ subscriptionId: "sub_1" })).rejects.toThrow(
+      PaymentError,
+    );
+    await expect(alipay.resumeSubscription({ subscriptionId: "sub_1" })).rejects.toMatchObject({
+      code: "unsupported",
+      provider: "alipay",
+    });
+    await expect(
+      alipay.updateSubscription({ subscriptionId: "sub_1", quantity: 2 }),
+    ).rejects.toThrow(PaymentError);
+    await expect(
+      alipay.updateSubscription({ subscriptionId: "sub_1", quantity: 2 }),
+    ).rejects.toMatchObject({
+      code: "unsupported",
+      provider: "alipay",
     });
     await expect(
       alipay.createPortalSession({ customerId: "cus_1", returnUrl: LOCAL_BASE }),

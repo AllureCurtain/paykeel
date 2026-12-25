@@ -139,13 +139,22 @@ export function normalizeMetadata(
  * Validates and normalizes an optional provider API `baseUrl` override, rejecting empty
  * or non-http(s) URLs up front instead of failing later with an opaque fetch error.
  */
+/** Strips trailing ASCII `/` characters in linear time (avoids polynomial ReDoS regexes). */
+export function stripTrailingSlashes(value: string): string {
+  let end = value.length;
+  while (end > 0 && value.charCodeAt(end - 1) === 47) {
+    end -= 1;
+  }
+  return end === value.length ? value : value.slice(0, end);
+}
+
 export function normalizeBaseUrl(
   baseUrl: string | undefined,
   defaultUrl: string,
   provider?: string,
 ): string {
   if (baseUrl === undefined) {
-    return defaultUrl.replace(/\/+$/, "");
+    return stripTrailingSlashes(defaultUrl);
   }
   const trimmed = trimString(baseUrl);
   if (!trimmed) {
@@ -173,7 +182,7 @@ export function normalizeBaseUrl(
       message: `Invalid baseUrl protocol "${parsed.protocol}": expected http: or https:.`,
     });
   }
-  return trimmed.replace(/\/+$/, "");
+  return stripTrailingSlashes(trimmed);
 }
 
 export function unixSecondsToIso(value: unknown): string | undefined {

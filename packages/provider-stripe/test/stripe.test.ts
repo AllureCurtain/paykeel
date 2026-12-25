@@ -2460,4 +2460,296 @@ describe("@paykeel/provider-stripe", () => {
       }),
     ).not.toThrow();
   });
+
+  it("resumes a scheduled-cancel subscription, forwards explicit Idempotency-Key only when provided, and validates errors", async () => {
+    const seen: Array<{ method: string; path: string; key: string | null; body: string | null }> =
+      [];
+    const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(String(input));
+      const method = init?.method ?? "GET";
+      const headers = new Headers(init?.headers);
+      const body = init?.body instanceof URLSearchParams ? init.body.toString() : null;
+      seen.push({ method, path: url.pathname, key: headers.get("Idempotency-Key"), body });
+
+      if (url.pathname === "/v1/subscriptions/sub_resume_missing") {
+        return jsonResponse({ status: "active", cancel_at_period_end: false, livemode: false });
+      }
+      return new Response(
+        JSON.stringify({
+          id: "sub_resume_1",
+          customer: "cus_resume_1",
+          status: "active",
+          cancel_at_period_end: false,
+          current_period_end: FIXED_NOW_SEC + 86400,
+          livemode: false,
+          metadata: { plan: "pro" },
+        }),
+        {
+          status: 200,
+          headers: { "Content-Type": "application/json", "stripe-request-id": "req_resume_1" },
+        },
+      );
+    });
+
+    const stripe = createStripeProvider({
+      apiKey: TEST_KEY,
+      webhookSecret: WEBHOOK_SECRET,
+      fetch: fetchMock,
+    });
+
+    const resumedDefault = await stripe.resumeSubscription({ subscriptionId: "sub_resume_1" });
+    expect(resumedDefault.subscriptionId).toBe("sub_resume_1");
+    expect(resumedDefault.status).toBe("active");
+    expect(resumedDefault.cancelAtPeriodEnd).toBe(false);
+    expect(resumedDefault.requestId).toBe("req_resume_1");
+
+    const resumedWithKey = await stripe.resumeSubscription({
+      subscriptionId: "sub_resume_1",
+      idempotencyKey: "explicit-resume-key",
+    });
+    expect(resumedWithKey.cancelAtPeriodEnd).toBe(false);
+
+    expect(seen).toEqual([
+      {
+        method: "POST",
+        path: "/v1/subscriptions/sub_resume_1",
+        key: null,
+        body: "cancel_at_period_end=false",
+      },
+      {
+        method: "POST",
+        path: "/v1/subscriptions/sub_resume_1",
+        key: "explicit-resume-key",
+        body: "cancel_at_period_end=false",
+      },
+    ]);
+
+    await expect(stripe.resumeSubscription({ subscriptionId: "   " })).rejects.toMatchObject({
+      code: "validation",
+      provider: "stripe",
+    });
+    await expect(
+      stripe.resumeSubscription({
+        subscriptionId: "sub_resume_1",
+        idempotencyKey: "k".repeat(256),
+      }),
+    ).rejects.toMatchObject({
+      code: "validation",
+      provider: "stripe",
+    });
+    await expect(
+      stripe.resumeSubscription({ subscriptionId: "sub_resume_missing" }),
+    ).rejects.toMatchObject({
+      code: "provider_error",
+      provider: "stripe",
+    });
+  });
+
+  it("updates subscription via auto-resolved single item, skips GET with explicit item or metadata-only, and validates edge cases", async () => {
+    const calls: Array<{
+      method: string;
+      path: string;
+      key: string | null;
+      body: URLSearchParams | null;
+    }> = [];
+
+    const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(String(input));
+      const method = init?.method ?? "GET";
+      const headers = new Headers(init?.headers);
+      const body = init?.body instanceof URLSearchParams ? init.body : null;
+      calls.push({ method, path: url.pathname, key: headers.get("Idempotency-Key"), body });
+
+      if (method === "GET" && url.pathname === "/v1/subscriptions/sub_single_1") {
+        return jsonResponse({
+          id: "sub_single_1",
+          status: "active",
+          items: { data: [{ id: "si_auto_1", price: { id: "price_basic" } }] },
+          livemode: false,
+        });
+      }
+      if (method === "GET" && url.pathname === "/v1/subscriptions/sub_multi_1") {
+        return jsonResponse({
+          id: "sub_multi_1",
+          status: "active",
+          items: { data: [{ id: "si_1" }, { id: "si_2" }] },
+          livemode: false,
+        });
+      }
+      if (method === "GET" && url.pathname === "/v1/subscriptions/sub_empty_items") {
+        return jsonResponse({
+          id: "sub_empty_items",
+          status: "active",
+          items: { data: [] },
+          livemode: false,
+        });
+      }
+      if (method === "POST" && url.pathname === "/v1/subscriptions/sub_missing_id") {
+        return jsonResponse({ status: "active", livemode: false });
+      }
+      if (method === "POST") {
+        const subId = url.pathname.split("/").pop() ?? "sub_unknown";
+        return new Response(
+          JSON.stringify({
+            id: subId,
+            customer: "cus_upd_1",
+            status: "active",
+            cancel_at_period_end: false,
+            items: {
+              data: [
+                {
+                  id: body?.get("items[0][id]") ?? "si_auto_1",
+                  price: {
+                    id: body?.get("items[0][price]") ?? "price_pro",
+                    recurring: { interval: "month", interval_count: 1 },
+                  },
+                },
+              ],
+            },
+            metadata: {
+              ...(body?.get("metadata[tier]") ? { tier: body.get("metadata[tier]") } : {}),
+              ...(body?.get("metadata[note]") ? { note: body.get("metadata[note]") } : {}),
+            },
+            livemode: false,
+          }),
+          {
+            status: 200,
+            headers: { "Content-Type": "application/json", "stripe-request-id": "req_upd_1" },
+          },
+        );
+      }
+      throw new Error(`Unexpected Stripe request: ${method} ${url.pathname}`);
+    });
+
+    const stripe = createStripeProvider({
+      apiKey: TEST_KEY,
+      webhookSecret: WEBHOOK_SECRET,
+      fetch: fetchMock,
+    });
+
+    // 1. Auto-resolves single item via GET and sends atomic POST with price + quantity + proration_behavior + metadata
+    const autoUpdated = await stripe.updateSubscription({
+      subscriptionId: "sub_single_1",
+      productId: "price_pro_yearly",
+      quantity: 5,
+      prorationBehavior: "always_invoice",
+      metadata: { tier: "enterprise" },
+      idempotencyKey: "explicit-update-key",
+    });
+    expect(autoUpdated.subscriptionId).toBe("sub_single_1");
+    expect(autoUpdated.productId).toBe("price_pro_yearly");
+    expect(autoUpdated.metadata).toEqual({ tier: "enterprise" });
+    expect(autoUpdated.requestId).toBe("req_upd_1");
+
+    expect(calls[0]?.method).toBe("GET");
+    expect(calls[0]?.path).toBe("/v1/subscriptions/sub_single_1");
+    expect(calls[1]?.method).toBe("POST");
+    expect(calls[1]?.path).toBe("/v1/subscriptions/sub_single_1");
+    expect(calls[1]?.key).toBe("explicit-update-key");
+    expect(calls[1]?.body?.get("items[0][id]")).toBe("si_auto_1");
+    expect(calls[1]?.body?.get("items[0][price]")).toBe("price_pro_yearly");
+    expect(calls[1]?.body?.get("items[0][quantity]")).toBe("5");
+    expect(calls[1]?.body?.get("proration_behavior")).toBe("always_invoice");
+    expect(calls[1]?.body?.get("metadata[tier]")).toBe("enterprise");
+
+    // 2. Skips GET when explicit subscriptionItemId is passed
+    const callsBeforeExplicit = calls.length;
+    await stripe.updateSubscription({
+      subscriptionId: "sub_multi_1",
+      subscriptionItemId: "si_2",
+      productId: "price_addon_v2",
+      prorationBehavior: "none",
+    });
+    expect(calls.length).toBe(callsBeforeExplicit + 1);
+    expect(calls[callsBeforeExplicit]?.method).toBe("POST");
+    expect(calls[callsBeforeExplicit]?.key).toBeNull();
+    expect(calls[callsBeforeExplicit]?.body?.get("items[0][id]")).toBe("si_2");
+    expect(calls[callsBeforeExplicit]?.body?.get("items[0][price]")).toBe("price_addon_v2");
+    expect(calls[callsBeforeExplicit]?.body?.get("items[0][quantity]")).toBeNull();
+    expect(calls[callsBeforeExplicit]?.body?.get("proration_behavior")).toBe("none");
+
+    // 3. Skips GET when only metadata is updated (and sends no items)
+    const callsBeforeMeta = calls.length;
+    await stripe.updateSubscription({
+      subscriptionId: "sub_meta_only",
+      metadata: { note: "vip" },
+    });
+    expect(calls.length).toBe(callsBeforeMeta + 1);
+    expect(calls[callsBeforeMeta]?.method).toBe("POST");
+    expect(calls[callsBeforeMeta]?.body?.get("items[0][id]")).toBeNull();
+    expect(calls[callsBeforeMeta]?.body?.get("metadata[note]")).toBe("vip");
+
+    // 4. Rejects multi-item subscription without explicit subscriptionItemId (validation)
+    await expect(
+      stripe.updateSubscription({
+        subscriptionId: "sub_multi_1",
+        quantity: 3,
+      }),
+    ).rejects.toMatchObject({
+      code: "validation",
+      provider: "stripe",
+      message: expect.stringContaining("subscriptionItemId"),
+    });
+
+    // 5. Rejects 0-item subscription (provider_error) and missing POST response id (provider_error)
+    await expect(
+      stripe.updateSubscription({
+        subscriptionId: "sub_empty_items",
+        quantity: 2,
+      }),
+    ).rejects.toMatchObject({
+      code: "provider_error",
+      provider: "stripe",
+    });
+    await expect(
+      stripe.updateSubscription({
+        subscriptionId: "sub_missing_id",
+        metadata: { note: "x" },
+      }),
+    ).rejects.toMatchObject({
+      code: "provider_error",
+      provider: "stripe",
+    });
+
+    // 6. Client-side validation errors (no HTTP calls made)
+    const callsBeforeValidation = calls.length;
+    await expect(
+      stripe.updateSubscription({ subscriptionId: "", metadata: { a: "1" } }),
+    ).rejects.toMatchObject({ code: "validation", provider: "stripe" });
+    await expect(
+      stripe.updateSubscription({ subscriptionId: "sub_single_1" }),
+    ).rejects.toMatchObject({ code: "validation", provider: "stripe" });
+    await expect(
+      stripe.updateSubscription({
+        subscriptionId: "sub_single_1",
+        productId: "price_pro",
+        prorationBehavior: "invalid_mode" as never,
+      }),
+    ).rejects.toMatchObject({ code: "validation", provider: "stripe" });
+    await expect(
+      stripe.updateSubscription({
+        subscriptionId: "sub_single_1",
+        quantity: 0,
+      }),
+    ).rejects.toMatchObject({ code: "validation", provider: "stripe" });
+    await expect(
+      stripe.updateSubscription({
+        subscriptionId: "sub_single_1",
+        quantity: 1.5,
+      }),
+    ).rejects.toMatchObject({ code: "validation", provider: "stripe" });
+    await expect(
+      stripe.updateSubscription({
+        subscriptionId: "sub_single_1",
+        productId: "   ",
+      }),
+    ).rejects.toMatchObject({ code: "validation", provider: "stripe" });
+    await expect(
+      stripe.updateSubscription({
+        subscriptionId: "sub_single_1",
+        metadata: { bad: 123 } as never,
+      }),
+    ).rejects.toMatchObject({ code: "validation", provider: "stripe" });
+    expect(calls.length).toBe(callsBeforeValidation);
+  });
 });

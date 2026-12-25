@@ -9,6 +9,8 @@ const REQUIRED_PROVIDER_METHODS = [
   "getRefund",
   "getSubscription",
   "cancelSubscription",
+  "resumeSubscription",
+  "updateSubscription",
   "createPortalSession",
   "verifyAndParseWebhook",
 ] as const;

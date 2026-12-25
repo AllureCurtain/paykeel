@@ -541,4 +541,310 @@ describe("examples/cloudflare-worker", () => {
     expect(badCancelFlag.status).toBe(400);
     expect(await badCancelFlag.json()).toMatchObject({ code: "validation" });
   });
+
+  it("lists configured channels via GET /api/channels (including mock when PAYKEEL_MOCK=true)", async () => {
+    const emptyRes = await app.request(
+      "http://localhost/api/channels",
+      {},
+      { API_AUTH_TOKEN: API_TOKEN },
+    );
+    expect(emptyRes.status).toBe(200);
+    expect(await emptyRes.json()).toEqual({ channels: [], mockEnabled: false });
+
+    const mockEnv: WorkerEnv = {
+      API_AUTH_TOKEN: API_TOKEN,
+      PAYKEEL_MOCK: "true",
+      STRIPE_SECRET_KEY: "sk_test_worker_123",
+      STRIPE_WEBHOOK_SECRET: STRIPE_WHSEC,
+    };
+    const res = await app.request("http://localhost/api/channels", {}, mockEnv);
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      mockEnabled: boolean;
+      channels: Array<{ key: string; provider: string }>;
+    };
+    expect(body.mockEnabled).toBe(true);
+    expect(body.channels.map((c) => c.key)).toEqual(["stripe", "mock"]);
+  });
+
+  it("runs the full zero-sandbox dev loop with in-process signed webhooks and atomic D1 deduplication", async () => {
+    const infoSpy = vi.spyOn(console, "info").mockImplementation(() => {});
+    try {
+      const { db, events, ledger } = createFakeD1();
+      const env: WorkerEnv = {
+        API_AUTH_TOKEN: API_TOKEN,
+        PUBLIC_ORIGIN: "https://billing.example.test",
+        PAYKEEL_MOCK: "true",
+        DB: db,
+      };
+      const authHeaders = {
+        Authorization: `Bearer ${API_TOKEN}`,
+        "Content-Type": "application/json",
+      };
+
+      const orderId = `ord_mock_loop_${Date.now()}`;
+      const checkoutRes = await app.request(
+        "http://localhost/api/checkout",
+        {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({
+            channel: "mock",
+            orderId,
+            amount: 1990,
+            currency: "USD",
+            subject: "Zero-Sandbox Pro Plan",
+          }),
+        },
+        env,
+      );
+      expect(checkoutRes.status).toBe(201);
+      const session = (await checkoutRes.json()) as {
+        provider: string;
+        orderId: string;
+        checkoutUrl?: string;
+      };
+      expect(session.provider).toBe("mock");
+      expect(session.checkoutUrl).toBe(`/api/dev/paykeel/checkout/${orderId}`);
+
+      // Render interactive visual mock checkout page
+      const pageRes = await app.request(
+        `http://localhost/api/dev/paykeel/checkout/${orderId}`,
+        {},
+        env,
+      );
+      expect(pageRes.status).toBe(200);
+      const pageHtml = await pageRes.text();
+      expect(pageHtml).toContain("Paykeel Dev Mock Checkout");
+      expect(pageHtml).toContain(orderId);
+
+      // Complete payment -> triggers in-process signed webhook -> atomic D1 DB.batch settles once
+      const completeRes = await app.request(
+        `http://localhost/api/dev/paykeel/action/${orderId}`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/x-www-form-urlencoded",
+            Accept: "application/json",
+          },
+          body: "action=complete",
+        },
+        env,
+      );
+      expect(completeRes.status).toBe(200);
+      const completeJson = (await completeRes.json()) as {
+        ok: boolean;
+        order: { status: string };
+        delivery: { status: number; ok: boolean; replayed: boolean };
+      };
+      expect(completeJson.ok).toBe(true);
+      expect(completeJson.order.status).toBe("succeeded");
+      expect(completeJson.delivery.status).toBe(200);
+      expect(completeJson.delivery.ok).toBe(true);
+      expect(completeJson.delivery.replayed).toBe(false);
+      expect(events.size).toBe(1);
+      expect(ledger.size).toBe(1);
+
+      // Replay webhook -> 200 deduplicated without double-writing ledger
+      const replayRes = await app.request(
+        `http://localhost/api/dev/paykeel/action/${orderId}`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/x-www-form-urlencoded",
+            Accept: "application/json",
+          },
+          body: "action=replay",
+        },
+        env,
+      );
+      expect(replayRes.status).toBe(200);
+      const replayJson = (await replayRes.json()) as {
+        ok: boolean;
+        delivery: { status: number; ok: boolean; replayed: boolean };
+      };
+      expect(replayJson.ok).toBe(true);
+      expect(replayJson.delivery.status).toBe(200);
+      expect(replayJson.delivery.ok).toBe(true);
+      expect(replayJson.delivery.replayed).toBe(true);
+      expect(events.size).toBe(1);
+      expect(ledger.size).toBe(1);
+    } finally {
+      infoSpy.mockRestore();
+    }
+  });
+
+  it("disables the dev mock simulator (404) when PAYKEEL_MOCK is not true", async () => {
+    const prodEnv: WorkerEnv = {
+      API_AUTH_TOKEN: API_TOKEN,
+      PUBLIC_ORIGIN: "https://billing.example.test",
+    };
+
+    const devCheckoutRes = await app.request(
+      "http://localhost/api/dev/paykeel/checkout/ord_1",
+      {},
+      prodEnv,
+    );
+    expect(devCheckoutRes.status).toBe(404);
+
+    const mockWebhookRes = await app.request(
+      "http://localhost/api/webhooks/pay/mock",
+      { method: "POST", body: "{}" },
+      prodEnv,
+    );
+    expect(mockWebhookRes.status).toBe(404);
+
+    const demoCheckoutRes = await app.request(
+      "http://localhost/demo/checkout",
+      { method: "POST", body: "paymentType=one_time" },
+      prodEnv,
+    );
+    expect(demoCheckoutRes.status).toBe(404);
+  });
+
+  it("renders GET /demo, GET /billing/return, and GET /billing/cancel safely", async () => {
+    const env: WorkerEnv = {
+      API_AUTH_TOKEN: API_TOKEN,
+      PAYKEEL_MOCK: "true",
+    };
+
+    const demoRes = await app.request("http://localhost/demo", {}, env);
+    expect(demoRes.status).toBe(200);
+    expect(demoRes.headers.get("content-type")).toContain("text/html");
+    const demoHtml = await demoRes.text();
+    expect(demoHtml).toContain("Paykeel Cloudflare Worker Demo");
+    expect(demoHtml).toContain("<code>mock</code>");
+    expect(demoHtml).toContain("/demo/checkout");
+
+    const returnRes = await app.request(
+      "http://localhost/billing/return?order=ord_safe_123",
+      {},
+      env,
+    );
+    expect(returnRes.status).toBe(200);
+    const returnHtml = await returnRes.text();
+    expect(returnHtml).toContain("ord_safe_123");
+    expect(returnHtml).toContain("Never treat this browser redirect as proof of payment");
+
+    const cancelRes = await app.request(
+      "http://localhost/billing/cancel?order=ord_cancel_123",
+      {},
+      env,
+    );
+    expect(cancelRes.status).toBe(200);
+    expect(await cancelRes.text()).toContain("ord_cancel_123");
+  });
+
+  it("supports resume and update subscription routes on channel=mock and validates bad payloads with 400", async () => {
+    const env: WorkerEnv = {
+      API_AUTH_TOKEN: API_TOKEN,
+      PUBLIC_ORIGIN: "https://billing.example.test",
+      PAYKEEL_MOCK: "true",
+    };
+    const authHeaders = {
+      Authorization: `Bearer ${API_TOKEN}`,
+      "Content-Type": "application/json",
+    };
+
+    const orderId = `ord_mock_sub_${Date.now()}`;
+    const checkoutRes = await app.request(
+      "http://localhost/api/checkout",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          channel: "mock",
+          orderId,
+          amount: 1990,
+          currency: "USD",
+          subject: "Pro Monthly",
+          paymentType: "subscription",
+          interval: "month",
+        }),
+      },
+      env,
+    );
+    expect(checkoutRes.status).toBe(201);
+
+    const orderRes = await app.request(
+      `http://localhost/api/orders/mock?orderId=${encodeURIComponent(orderId)}`,
+      { headers: { Authorization: `Bearer ${API_TOKEN}` } },
+      env,
+    );
+    expect(orderRes.status).toBe(200);
+    const order = (await orderRes.json()) as { subscriptionId?: string };
+    expect(order.subscriptionId).toBeTruthy();
+    const subId = order.subscriptionId!;
+
+    // Schedule cancel at period end, then resume
+    const cancelRes = await app.request(
+      `http://localhost/api/subscriptions/mock/${encodeURIComponent(subId)}/cancel`,
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ cancelAtPeriodEnd: true }),
+      },
+      env,
+    );
+    expect(cancelRes.status).toBe(200);
+    expect(await cancelRes.json()).toMatchObject({ cancelAtPeriodEnd: true });
+
+    const resumeRes = await app.request(
+      `http://localhost/api/subscriptions/mock/${encodeURIComponent(subId)}/resume`,
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({}),
+      },
+      env,
+    );
+    expect(resumeRes.status).toBe(200);
+    expect(await resumeRes.json()).toMatchObject({
+      subscriptionId: subId,
+      status: "active",
+      cancelAtPeriodEnd: false,
+    });
+
+    // Update plan, quantity, prorationBehavior, and metadata
+    const updateRes = await app.request(
+      `http://localhost/api/subscriptions/mock/${encodeURIComponent(subId)}/update`,
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          productId: "prod_team_annual",
+          quantity: 3,
+          prorationBehavior: "create_prorations",
+          metadata: { tier: "team" },
+        }),
+      },
+      env,
+    );
+    expect(updateRes.status).toBe(200);
+    expect(await updateRes.json()).toMatchObject({
+      subscriptionId: subId,
+      productId: "prod_team_annual",
+      metadata: { tier: "team" },
+    });
+
+    // Bad update payloads -> 400 validation
+    for (const badBody of [
+      { quantity: 0 },
+      { quantity: "three" },
+      { prorationBehavior: "invalid_mode" },
+      { metadata: "not-an-object" },
+    ]) {
+      const badRes = await app.request(
+        `http://localhost/api/subscriptions/mock/${encodeURIComponent(subId)}/update`,
+        {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify(badBody),
+        },
+        env,
+      );
+      expect(badRes.status).toBe(400);
+      expect(await badRes.json()).toMatchObject({ code: "validation" });
+    }
+  });
 });

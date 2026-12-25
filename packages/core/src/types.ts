@@ -261,6 +261,33 @@ export interface CancelSubscriptionInput {
   idempotencyKey?: string;
 }
 
+export type ProrationBehavior = "create_prorations" | "always_invoice" | "none";
+
+/**
+ * Resumes a subscription scheduled for cancellation at period end (or paused where supported).
+ */
+export interface ResumeSubscriptionInput {
+  subscriptionId: string;
+  /** Optional caller-provided idempotency key override (Stripe; max 255 UTF-8 bytes). */
+  idempotencyKey?: string;
+}
+
+export interface UpdateSubscriptionInput {
+  subscriptionId: string;
+  /** Target price/product ID for plan upgrade or downgrade. */
+  productId?: string;
+  /** Positive safe integer seat/unit count. */
+  quantity?: number;
+  /** Optional explicit item ID for multi-item subscriptions (e.g. Stripe `si_...` or Creem `item_...`). */
+  subscriptionItemId?: string;
+  /** Controls proration behavior when changing plan or quantity. */
+  prorationBehavior?: ProrationBehavior;
+  /** Key-value string metadata updates where supported. */
+  metadata?: Record<string, string>;
+  /** Optional caller-provided idempotency key override (Stripe; max 255 UTF-8 bytes). */
+  idempotencyKey?: string;
+}
+
 export interface Subscription {
   provider: string;
   subscriptionId: string;
@@ -354,6 +381,8 @@ export interface PaymentProvider {
 
   getSubscription(input: GetSubscriptionInput): Promise<Subscription>;
   cancelSubscription(input: CancelSubscriptionInput): Promise<Subscription>;
+  resumeSubscription(input: ResumeSubscriptionInput): Promise<Subscription>;
+  updateSubscription(input: UpdateSubscriptionInput): Promise<Subscription>;
   createPortalSession(input: CreatePortalSessionInput): Promise<PortalSession>;
 
   verifyAndParseWebhook(input: WebhookInput): Promise<NormalizedWebhookEvent>;

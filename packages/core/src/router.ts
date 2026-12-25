@@ -17,12 +17,20 @@ import type {
   PortalSession,
   RefundInput,
   RefundResult,
+  ResumeSubscriptionInput,
   Subscription,
+  UpdateSubscriptionInput,
   WebhookInput,
 } from "./types.js";
 
 export type ProviderRouteKey<TProviders extends Record<string, PaymentProvider>> =
   (keyof TProviders & string) | (string & {});
+
+export interface PaymentChannelDescriptor {
+  readonly key: string;
+  readonly provider: string;
+  readonly capabilities: Readonly<ProviderCapabilities>;
+}
 
 export interface PaymentRouterOptions<K extends string = string> {
   /**
@@ -57,6 +65,8 @@ export interface PaymentRouter<
   resolve(key?: string): PaymentProvider;
   /** Returns frozen `capabilities` for the specified (or default) provider. */
   capabilities(key?: ProviderRouteKey<TProviders>): Readonly<ProviderCapabilities>;
+  /** Returns a frozen list of registered channel descriptors in registration order. */
+  listChannels(): readonly PaymentChannelDescriptor[];
   createCheckout(
     key: ProviderRouteKey<TProviders>,
     input: CreateCheckoutInput,
@@ -73,6 +83,14 @@ export interface PaymentRouter<
     key: ProviderRouteKey<TProviders>,
     input: CancelSubscriptionInput,
   ): Promise<Subscription>;
+  resumeSubscription(
+    key: ProviderRouteKey<TProviders>,
+    input: ResumeSubscriptionInput,
+  ): Promise<Subscription>;
+  updateSubscription(
+    key: ProviderRouteKey<TProviders>,
+    input: UpdateSubscriptionInput,
+  ): Promise<Subscription>;
   createPortalSession(
     key: ProviderRouteKey<TProviders>,
     input: CreatePortalSessionInput,
@@ -81,6 +99,47 @@ export interface PaymentRouter<
     key: ProviderRouteKey<TProviders>,
     input: WebhookInput,
   ): Promise<NormalizedWebhookEvent>;
+}
+
+/**
+ * Filters out disabled (`undefined`, `null`, or `false`) entries from a provider map
+ * so conditional env-driven router construction composes cleanly with `createPaymentRouter()`.
+ */
+export function compactProviders<
+  TEntries extends Record<string, PaymentProvider | null | undefined | false>,
+>(entries: TEntries): Record<string, PaymentProvider> {
+  if (!entries || typeof entries !== "object" || Array.isArray(entries)) {
+    throw new PaymentError({
+      code: "validation",
+      message: "compactProviders() requires a plain object of PaymentProviders.",
+    });
+  }
+
+  const result: Record<string, PaymentProvider> = {};
+  const seenKeys = new Set<string>();
+
+  for (const [rawKey, provider] of Object.entries(entries)) {
+    const key = rawKey.trim();
+    if (!key) {
+      throw new PaymentError({
+        code: "validation",
+        message: "compactProviders() route keys must be non-empty strings.",
+      });
+    }
+    if (seenKeys.has(key)) {
+      throw new PaymentError({
+        code: "validation",
+        message: `Duplicate payment provider key "${key}".`,
+      });
+    }
+    seenKeys.add(key);
+    if (provider === undefined || provider === null || provider === false) {
+      continue;
+    }
+    result[key] = provider;
+  }
+
+  return result;
 }
 
 /**
@@ -100,6 +159,7 @@ export function createPaymentRouter<TProviders extends Record<string, PaymentPro
 
   const normalizedMap: Record<string, PaymentProvider> = {};
   const names: (keyof TProviders & string)[] = [];
+  const channels: PaymentChannelDescriptor[] = [];
 
   for (const [rawKey, provider] of Object.entries(providers)) {
     const key = rawKey.trim();
@@ -115,8 +175,16 @@ export function createPaymentRouter<TProviders extends Record<string, PaymentPro
         message: `Duplicate payment router key "${key}".`,
       });
     }
-    normalizedMap[key] = createPaymentClient(provider);
+    const validated = createPaymentClient(provider);
+    normalizedMap[key] = validated;
     names.push(key as keyof TProviders & string);
+    channels.push(
+      Object.freeze({
+        key,
+        provider: validated.name,
+        capabilities: validated.capabilities,
+      }),
+    );
   }
 
   if (names.length === 0) {
@@ -143,6 +211,7 @@ export function createPaymentRouter<TProviders extends Record<string, PaymentPro
 
   const frozenProviders = Object.freeze({ ...normalizedMap }) as Readonly<TProviders>;
   const frozenNames = Object.freeze([...names]);
+  const frozenChannels = Object.freeze([...channels]);
 
   function has(key: string): key is keyof TProviders & string {
     if (typeof key !== "string") return false;
@@ -179,6 +248,9 @@ export function createPaymentRouter<TProviders extends Record<string, PaymentPro
     capabilities(key?: ProviderRouteKey<TProviders>): Readonly<ProviderCapabilities> {
       return resolve(key).capabilities;
     },
+    listChannels(): readonly PaymentChannelDescriptor[] {
+      return frozenChannels;
+    },
     createCheckout(
       key: ProviderRouteKey<TProviders>,
       input: CreateCheckoutInput,
@@ -211,6 +283,18 @@ export function createPaymentRouter<TProviders extends Record<string, PaymentPro
       input: CancelSubscriptionInput,
     ): Promise<Subscription> {
       return resolve(key).cancelSubscription(input);
+    },
+    resumeSubscription(
+      key: ProviderRouteKey<TProviders>,
+      input: ResumeSubscriptionInput,
+    ): Promise<Subscription> {
+      return resolve(key).resumeSubscription(input);
+    },
+    updateSubscription(
+      key: ProviderRouteKey<TProviders>,
+      input: UpdateSubscriptionInput,
+    ): Promise<Subscription> {
+      return resolve(key).updateSubscription(input);
     },
     createPortalSession(
       key: ProviderRouteKey<TProviders>,
