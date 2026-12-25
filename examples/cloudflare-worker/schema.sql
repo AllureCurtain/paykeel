@@ -24,3 +24,23 @@ CREATE TABLE IF NOT EXISTS paykeel_ledger_entries (
   occurred_at TEXT NOT NULL,
   PRIMARY KEY (provider, event_id)
 );
+
+CREATE TABLE IF NOT EXISTS paykeel_orders (
+  order_id          TEXT PRIMARY KEY,
+  provider          TEXT NOT NULL,
+  provider_order_id TEXT,
+  status            TEXT NOT NULL,
+  amount            INTEGER,
+  currency          TEXT,
+  updated_at        TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS paykeel_subscriptions (
+  subscription_id      TEXT PRIMARY KEY,
+  provider             TEXT NOT NULL,
+  customer_id          TEXT,
+  status               TEXT NOT NULL,
+  cancel_at_period_end INTEGER NOT NULL DEFAULT 0,
+  current_period_end   TEXT,
+  updated_at           TEXT NOT NULL
+);

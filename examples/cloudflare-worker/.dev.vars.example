@@ -1,7 +1,13 @@
 # Copy this file to `.dev.vars` for local `wrangler dev` testing.
 # Never commit `.dev.vars` or real credentials.
 
-PUBLIC_ORIGIN=https://your-worker.example.workers.dev
+# Zero-sandbox local dev mode: set to `true` to enable the in-isolate `mock`
+# payment channel, `/demo` one-click checkout page, and `/api/dev/paykeel/*`
+# visual checkout + signed webhook simulator with zero real merchant keys.
+# NEVER enable `PAYKEEL_MOCK=true` in production.
+PAYKEEL_MOCK=true
+
+PUBLIC_ORIGIN=http://localhost:8787
 API_AUTH_TOKEN=replace-with-a-long-random-secret-token
 
 # Stripe (Test Mode)

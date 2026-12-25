@@ -40,6 +40,13 @@ const creem = createPaymentClient(
   - 显式门控：`closeOrder: false`、`refund: false`（`closeOrder`、`refund` 与 `getRefund` 均会抛出 `PaymentError { code: "unsupported" }`）。
   - 在 Creem 商户后台发起退款后，Creem 会推送 `refund.created` Webhook：Paykeel 会检查 `object.status`（`failed`/`canceled` -> `refund.failed`，`pending` -> 忽略并返回 200，其余 -> `refund.succeeded`）。
   - 争议事件 `dispute.created` 映射为统一事件 `dispute.created`；其他未映射事件会以 `unsupported` 拒绝（适配器返回 200 并可按需走 `onIgnored`）。
+- **订阅恢复与升降配（`resumeSubscription` / `updateSubscription`）**：
+  - `resumeSubscription({ subscriptionId })`：调用 `POST /v1/subscriptions/{id}/resume`（空 JSON 请求体 `{}`）恢复订阅。
+  - `updateSubscription({ subscriptionId, productId?, quantity?, subscriptionItemId?, prorationBehavior? })`：
+    - **不支持 `metadata` 更新**：传入 `metadata` 会抛出 `PaymentError { code: "unsupported" }`。
+    - **方案升级与席位数量变更需分开调用**：传入 `productId` 调用 `POST /v1/subscriptions/{id}/upgrade`（请求体 `{ product_id, update_behavior? }`）；传入 `quantity` 调用 `POST /v1/subscriptions/{id}`（请求体 `{ items: [{ id, units }], update_behavior? }`），若省略 `subscriptionItemId` 会先 `GET /v1/subscriptions?subscription_id={id}` 自动解析单一条目，多条目订阅需显式传入 `subscriptionItemId`。同时传入 `productId` 与 `quantity` 会抛出 `validation` 错误。
+    - **`prorationBehavior` 映射为 Creem `update_behavior`**：`"always_invoice"` -> `"proration-charge-immediately"`、`"create_prorations"` -> `"proration-charge"`、`"none"` -> `"proration-none"`。
+- **离线配置诊断（`diagnoseCreemConfig`）**：可从 `paykeel` 或 `paykeel/core` 调用 `diagnoseCreemConfig(config)` 进行零网络启动前预检，校验 `apiKey` 前缀（`creem_test_` / `creem_live_`）、`mode` 一致性、`webhookSecret` 与 `baseUrl`。
 - **环境字段映射**：Creem API 与 Webhook 载荷中的 `mode` 字段返回 `"prod" | "test" | "sandbox"`，Paykeel 内部已自动将 `"prod"` 对齐校验为 `"live"`、将 `"sandbox"` 对齐校验为 `"test"`，严防测试回调串入生产账本。
 - **查单 ID 前缀校验**：
   - `getOrder({ providerOrderId })` 传入结账会话 ID（`ch_...` / `chk_...`）时查询 `GET /v1/checkouts`，传入交易 ID（`tran_...`）时自动查询 `GET /v1/transactions` 并归一化退款状态与 `refundedAmount`。
