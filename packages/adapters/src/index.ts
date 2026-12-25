@@ -624,3 +624,10 @@ export function createNextWebhookRouter(
     return handle(request);
   };
 }
+
+export {
+  createNodeWebhookHandler,
+  createNodeWebhookRouter,
+  type NodeIncomingMessageLike,
+  type NodeServerResponseLike,
+} from "./node.js";
