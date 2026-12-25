@@ -41,6 +41,7 @@ import {
   isRecord,
   normalizeMetadata,
   normalizeSecretList,
+  stripTrailingSlashes,
   trimString,
   utf8ToBytes,
   validateBillingInterval,
@@ -159,10 +160,10 @@ function normalizeCheckoutBaseUrl(raw: string, provider: string): string {
           "MockProvider checkoutBaseUrl must use http://, https://, or a root-relative / path.",
       });
     }
-    return trimmed.replace(/\/+$/, "");
+    return stripTrailingSlashes(trimmed);
   }
   if (trimmed.startsWith("/") && !trimmed.startsWith("//")) {
-    return trimmed.replace(/\/+$/, "");
+    return stripTrailingSlashes(trimmed);
   }
   throw new PaymentError({
     code: "validation",

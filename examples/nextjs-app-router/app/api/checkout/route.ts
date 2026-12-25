@@ -40,7 +40,12 @@ export async function POST(request: Request): Promise<Response> {
     );
   }
 
-  const appUrl = (process.env.NEXT_PUBLIC_APP_URL ?? "http://localhost:3000").replace(/\/+$/, "");
+  const rawAppUrl = process.env.NEXT_PUBLIC_APP_URL ?? "http://localhost:3000";
+  let urlEnd = rawAppUrl.length;
+  while (urlEnd > 0 && rawAppUrl.charCodeAt(urlEnd - 1) === 47) {
+    urlEnd -= 1;
+  }
+  const appUrl = rawAppUrl.slice(0, urlEnd);
   const orderId = `ord_${crypto.randomUUID().replaceAll("-", "")}`;
 
   // TODO: Persist the pending order in PostgreSQL BEFORE calling router.createCheckout():

@@ -84,6 +84,14 @@ function getOrCreateMockProvider(): MockProvider | undefined {
   return state.mockProvider;
 }
 
+function stripTrailingSlashes(value: string): string {
+  let end = value.length;
+  while (end > 0 && value.charCodeAt(end - 1) === 47) {
+    end -= 1;
+  }
+  return end === value.length ? value : value.slice(0, end);
+}
+
 /**
  * Builds and caches a multi-provider `PaymentRouter` driven by environment variables.
  * Uses `compactProviders` so unconfigured gateways are omitted automatically.
@@ -94,7 +102,7 @@ export function getPaymentRouter(): PaymentRouter {
     return state.router;
   }
 
-  const appUrl = (process.env.NEXT_PUBLIC_APP_URL ?? "http://localhost:3000").replace(/\/+$/, "");
+  const appUrl = stripTrailingSlashes(process.env.NEXT_PUBLIC_APP_URL ?? "http://localhost:3000");
   const mockProvider = getOrCreateMockProvider();
 
   const providers = compactProviders({

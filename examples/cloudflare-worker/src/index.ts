@@ -99,6 +99,14 @@ function trimString(value: unknown): string | undefined {
   return trimmed.length > 0 ? trimmed : undefined;
 }
 
+function stripTrailingSlashes(value: string): string {
+  let end = value.length;
+  while (end > 0 && value.charCodeAt(end - 1) === 47) {
+    end -= 1;
+  }
+  return end === value.length ? value : value.slice(0, end);
+}
+
 function requireEnv(value: string | undefined, name: string, provider: string): string {
   if (!value?.trim()) {
     throw new PaymentError({
@@ -169,7 +177,9 @@ function hasWechatConfig(env: WorkerEnv): boolean {
 }
 
 function buildPaymentRouter(env: WorkerEnv): PaymentRouter | undefined {
-  const publicOrigin = env.PUBLIC_ORIGIN?.trim().replace(/\/+$/, "") || undefined;
+  const publicOrigin = trimString(env.PUBLIC_ORIGIN)
+    ? stripTrailingSlashes(trimString(env.PUBLIC_ORIGIN)!)
+    : undefined;
 
   const providers = compactProviders({
     stripe: hasStripeConfig(env)
@@ -612,9 +622,7 @@ app.post("/demo/checkout", async (c) => {
   const currency = trimString(params.get("currency")) ?? "USD";
   const subject = trimString(params.get("subject")) ?? "Paykeel Demo Order";
   const orderId = `demo_${globalThis.crypto.randomUUID().slice(0, 8)}`;
-  const origin =
-    c.env.PUBLIC_ORIGIN?.trim().replace(/\/+$/, "") ||
-    new URL(c.req.url).origin.replace(/\/+$/, "");
+  const origin = stripTrailingSlashes(trimString(c.env.PUBLIC_ORIGIN) ?? new URL(c.req.url).origin);
 
   const session = await devMockProvider.createCheckout({
     orderId,
@@ -959,9 +967,8 @@ app.post("/api/checkout", async (c) => {
   const provider = resolveChannelProvider(body.channel, c.env);
   const publicOrigin =
     body.channel === "mock"
-      ? c.env.PUBLIC_ORIGIN?.trim().replace(/\/+$/, "") ||
-        new URL(c.req.url).origin.replace(/\/+$/, "")
-      : requireEnv(c.env.PUBLIC_ORIGIN, "PUBLIC_ORIGIN", body.channel).replace(/\/+$/, "");
+      ? stripTrailingSlashes(trimString(c.env.PUBLIC_ORIGIN) ?? new URL(c.req.url).origin)
+      : stripTrailingSlashes(requireEnv(c.env.PUBLIC_ORIGIN, "PUBLIC_ORIGIN", body.channel));
   const money =
     body.amount !== undefined && body.currency !== undefined
       ? { amount: body.amount, currency: body.currency }
@@ -1116,7 +1123,9 @@ app.post("/api/subscriptions/:channel/:subscriptionId/update", async (c) => {
 app.post("/api/portal", async (c) => {
   const body = await readJsonBody(c.req, PortalBodySchema);
   const provider = resolveChannelProvider(body.channel, c.env);
-  const publicOrigin = c.env.PUBLIC_ORIGIN?.trim().replace(/\/+$/, "");
+  const publicOrigin = trimString(c.env.PUBLIC_ORIGIN)
+    ? stripTrailingSlashes(trimString(c.env.PUBLIC_ORIGIN)!)
+    : undefined;
   const portal = await provider.createPortalSession({
     customerId: body.customerId,
     returnUrl: trimString(body.returnUrl) ?? (publicOrigin ? `${publicOrigin}/billing` : undefined),

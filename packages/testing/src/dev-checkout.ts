@@ -7,7 +7,7 @@ import {
   type PaymentOrder,
   type WebhookEventType,
 } from "@paykeel/core";
-import { trimString } from "@paykeel/core/internal";
+import { stripTrailingSlashes, trimString } from "@paykeel/core/internal";
 import type { MockCheckoutRecord, MockProvider } from "./mock-provider.js";
 
 export type MockCheckoutAction =
@@ -101,7 +101,7 @@ function normalizeBasePath(raw: string | undefined, provider: string): string {
       message: 'basePath must be a root-relative path starting with a single "/".',
     });
   }
-  return trimmed.replace(/\/+$/, "");
+  return stripTrailingSlashes(trimmed);
 }
 
 function normalizeConfiguredWebhookUrl(
@@ -147,6 +147,22 @@ function htmlResponse(html: string, status = 200, extraHeaders?: Record<string, 
     status,
     headers: { ...HTML_HEADERS, ...extraHeaders },
   });
+}
+
+function safePublicErrorMessage(error: unknown, fallback: string): string {
+  if (!isPaymentError(error)) return fallback;
+  switch (error.code) {
+    case "not_found":
+      return "Order not found.";
+    case "conflict":
+      return "Order state does not allow the requested action.";
+    case "validation":
+      return "Invalid mock checkout request.";
+    case "unsupported":
+      return "Unsupported mock checkout action.";
+    default:
+      return fallback;
+  }
 }
 
 function mapErrorStatus(error: unknown): number {
@@ -507,7 +523,7 @@ export function createMockCheckoutServer(
         });
       } catch (error) {
         const status = mapErrorStatus(error);
-        const msg = isPaymentError(error) ? error.message : "Order lookup failed.";
+        const msg = safePublicErrorMessage(error, "Order lookup failed.");
         return renderErrorPage(status === 404 ? "Order Not Found" : "Error", msg, status);
       }
     }
@@ -538,7 +554,7 @@ export function createMockCheckoutServer(
           {
             ok: false,
             code: isPaymentError(error) ? error.code : "internal_error",
-            message: isPaymentError(error) ? error.message : "Order lookup failed.",
+            message: safePublicErrorMessage(error, "Order lookup failed."),
           },
           status,
         );
@@ -675,7 +691,9 @@ export function createMockCheckoutServer(
               responseBody: "",
               deliveredAt,
               replayed,
-              error: dispatchError instanceof Error ? dispatchError.message : String(dispatchError),
+              error: isPaymentError(dispatchError)
+                ? `Webhook dispatch failed (${dispatchError.code}).`
+                : "Webhook dispatch failed.",
             };
           }
         } else if (configuredWebhookUrl || sanitizeHttpUrl(checkout?.notifyUrl)) {
@@ -707,7 +725,9 @@ export function createMockCheckoutServer(
               responseBody: "",
               deliveredAt,
               replayed,
-              error: dispatchError instanceof Error ? dispatchError.message : String(dispatchError),
+              error: isPaymentError(dispatchError)
+                ? `Webhook dispatch failed (${dispatchError.code}).`
+                : "Webhook dispatch failed.",
             };
           }
         } else {
@@ -753,7 +773,7 @@ export function createMockCheckoutServer(
         });
       } catch (error) {
         const status = mapErrorStatus(error);
-        const message = isPaymentError(error) ? error.message : "Failed to execute action.";
+        const message = safePublicErrorMessage(error, "Failed to execute action.");
         if (prefersJson) {
           return jsonResponse(
             {
