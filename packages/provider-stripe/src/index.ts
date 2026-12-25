@@ -22,9 +22,12 @@ import {
   type PaymentOrder,
   type PaymentProvider,
   type PortalSession,
+  type ProrationBehavior,
   type RefundInput,
   type RefundResult,
+  type ResumeSubscriptionInput,
   type Subscription,
+  type UpdateSubscriptionInput,
   type WebhookInput,
 } from "@paykeel/core";
 import {
@@ -1186,6 +1189,187 @@ export function createStripeProvider(config: StripeProviderConfig): PaymentProvi
             provider: STRIPE_PROVIDER_NAME,
             requestId,
             message: "Stripe cancelSubscription response did not include an id.",
+            raw: data,
+          });
+        }
+        return normalizeStripeSubscription(data, requestId);
+      },
+
+      async resumeSubscription(input: ResumeSubscriptionInput): Promise<Subscription> {
+        assertCapability(STRIPE_PROVIDER_NAME, STRIPE_CAPABILITIES.subscription, "subscription");
+        const subId = trimString(input.subscriptionId);
+        if (!subId) {
+          throw new PaymentError({
+            code: "validation",
+            provider: STRIPE_PROVIDER_NAME,
+            message: "subscriptionId is required for Stripe resumeSubscription().",
+          });
+        }
+        const idempotencyKey = validateIdempotencyKey(input.idempotencyKey, STRIPE_PROVIDER_NAME);
+
+        const { data, requestId } = await requestStripe({
+          method: "POST",
+          path: `/v1/subscriptions/${encodeURIComponent(subId)}`,
+          operation: "write",
+          params: { cancel_at_period_end: false },
+          idempotencyKey,
+        });
+
+        if (!asString(data.id)) {
+          throw new PaymentError({
+            code: "provider_error",
+            provider: STRIPE_PROVIDER_NAME,
+            requestId,
+            message: "Stripe resumeSubscription response did not include an id.",
+            raw: data,
+          });
+        }
+        return normalizeStripeSubscription(data, requestId);
+      },
+
+      async updateSubscription(input: UpdateSubscriptionInput): Promise<Subscription> {
+        assertCapability(STRIPE_PROVIDER_NAME, STRIPE_CAPABILITIES.subscription, "subscription");
+        const subId = trimString(input.subscriptionId);
+        if (!subId) {
+          throw new PaymentError({
+            code: "validation",
+            provider: STRIPE_PROVIDER_NAME,
+            message: "subscriptionId is required for Stripe updateSubscription().",
+          });
+        }
+
+        if (input.productId !== undefined && trimString(input.productId) === undefined) {
+          throw new PaymentError({
+            code: "validation",
+            provider: STRIPE_PROVIDER_NAME,
+            message: "productId must be a non-empty string when provided.",
+          });
+        }
+        const productId = trimString(input.productId);
+
+        const quantity =
+          input.quantity !== undefined
+            ? validateQuantity(input.quantity, STRIPE_PROVIDER_NAME)
+            : undefined;
+
+        if (
+          input.subscriptionItemId !== undefined &&
+          trimString(input.subscriptionItemId) === undefined
+        ) {
+          throw new PaymentError({
+            code: "validation",
+            provider: STRIPE_PROVIDER_NAME,
+            message: "subscriptionItemId must be a non-empty string when provided.",
+          });
+        }
+        const explicitItemId = trimString(input.subscriptionItemId);
+
+        const metadata = normalizeMetadata(input.metadata, STRIPE_PROVIDER_NAME);
+
+        let prorationBehavior: ProrationBehavior | undefined;
+        if (input.prorationBehavior !== undefined) {
+          if (
+            input.prorationBehavior === "create_prorations" ||
+            input.prorationBehavior === "always_invoice" ||
+            input.prorationBehavior === "none"
+          ) {
+            prorationBehavior = input.prorationBehavior;
+          } else {
+            throw new PaymentError({
+              code: "validation",
+              provider: STRIPE_PROVIDER_NAME,
+              message: `Invalid prorationBehavior "${String(input.prorationBehavior)}". Expected "create_prorations", "always_invoice", or "none".`,
+            });
+          }
+        }
+
+        const idempotencyKey = validateIdempotencyKey(input.idempotencyKey, STRIPE_PROVIDER_NAME);
+
+        if (productId === undefined && quantity === undefined && metadata === undefined) {
+          throw new PaymentError({
+            code: "validation",
+            provider: STRIPE_PROVIDER_NAME,
+            message:
+              "At least one of productId, quantity, or metadata is required for Stripe updateSubscription().",
+          });
+        }
+
+        let itemId: string | undefined;
+        if (productId !== undefined || quantity !== undefined) {
+          itemId = explicitItemId;
+          if (!itemId) {
+            const { data: currentSub, requestId: getReqId } = await requestStripe({
+              method: "GET",
+              path: `/v1/subscriptions/${encodeURIComponent(subId)}`,
+              operation: "read",
+            });
+            const rawItems =
+              isRecord(currentSub.items) && Array.isArray(currentSub.items.data)
+                ? currentSub.items.data
+                : [];
+            if (rawItems.length === 0) {
+              throw new PaymentError({
+                code: "provider_error",
+                provider: STRIPE_PROVIDER_NAME,
+                requestId: getReqId,
+                message: `Stripe subscription "${subId}" has no subscription items to update.`,
+                raw: currentSub,
+              });
+            }
+            if (rawItems.length > 1) {
+              throw new PaymentError({
+                code: "validation",
+                provider: STRIPE_PROVIDER_NAME,
+                requestId: getReqId,
+                message: `Stripe subscription "${subId}" has multiple subscription items (${rawItems.length}); pass subscriptionItemId explicitly to avoid updating the wrong item.`,
+              });
+            }
+            const firstItem = isRecord(rawItems[0]) ? rawItems[0] : undefined;
+            const resolvedId = asString(firstItem?.id);
+            if (!resolvedId) {
+              throw new PaymentError({
+                code: "provider_error",
+                provider: STRIPE_PROVIDER_NAME,
+                requestId: getReqId,
+                message: `Stripe subscription "${subId}" item did not include a valid id.`,
+                raw: currentSub,
+              });
+            }
+            itemId = resolvedId;
+          }
+        }
+
+        const params: Record<string, unknown> = {};
+        if (itemId) {
+          params.items = [
+            {
+              id: itemId,
+              ...(productId !== undefined ? { price: productId } : {}),
+              ...(quantity !== undefined ? { quantity } : {}),
+            },
+          ];
+        }
+        if (prorationBehavior !== undefined) {
+          params.proration_behavior = prorationBehavior;
+        }
+        if (metadata !== undefined) {
+          params.metadata = metadata;
+        }
+
+        const { data, requestId } = await requestStripe({
+          method: "POST",
+          path: `/v1/subscriptions/${encodeURIComponent(subId)}`,
+          operation: "write",
+          params,
+          idempotencyKey,
+        });
+
+        if (!asString(data.id)) {
+          throw new PaymentError({
+            code: "provider_error",
+            provider: STRIPE_PROVIDER_NAME,
+            requestId,
+            message: "Stripe updateSubscription response did not include an id.",
             raw: data,
           });
         }

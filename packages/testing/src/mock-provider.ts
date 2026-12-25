@@ -2,6 +2,7 @@ import {
   assertCapability,
   assertCheckoutModeSupported,
   type CancelSubscriptionInput,
+  type CheckoutMode,
   type CheckoutSession,
   type CloseOrderInput,
   type CloseOrderResult,
@@ -17,13 +18,17 @@ import {
   PaymentError,
   type PaymentErrorCode,
   type PaymentErrorInit,
+  type PaymentIntentType,
   type PaymentOrder,
   type PaymentProvider,
   type PortalSession,
+  type ProrationBehavior,
   type ProviderCapabilities,
   type RefundInput,
   type RefundResult,
+  type ResumeSubscriptionInput,
   type Subscription,
+  type UpdateSubscriptionInput,
   type WebhookEventType,
   type WebhookInput,
 } from "@paykeel/core";
@@ -59,8 +64,23 @@ export type MockInterceptableMethod =
   | "getRefund"
   | "getSubscription"
   | "cancelSubscription"
+  | "resumeSubscription"
+  | "updateSubscription"
   | "createPortalSession"
   | "verifyAndParseWebhook";
+
+export interface MockCheckoutRecord {
+  orderId: string;
+  subject: string;
+  paymentType: PaymentIntentType;
+  mode: CheckoutMode;
+  quantity: number;
+  productId?: string;
+  successUrl?: string;
+  cancelUrl?: string;
+  notifyUrl?: string;
+  createdAt: string;
+}
 
 export interface MockProviderOptions {
   name?: string;
@@ -75,6 +95,12 @@ export interface MockProviderOptions {
   maxWebhookBodyBytes?: number;
   /** Custom clock returning Unix epoch milliseconds (useful for deterministic replay tests). */
   now?: () => number;
+  /**
+   * Optional base URL (e.g. `"http://localhost:3000/api/dev/paykeel"` or `"/api/dev/paykeel"`)
+   * for local visual mock checkout pages. When set, `createCheckout()` points `checkoutUrl`
+   * (redirect/h5) and `qrCodeUrl` (qrcode) to `${checkoutBaseUrl}/checkout/${encodeURIComponent(orderId)}`.
+   */
+  checkoutBaseUrl?: string;
   capabilities?: Partial<ProviderCapabilities>;
 }
 
@@ -93,7 +119,57 @@ const WRITE_METHODS = new Set<MockInterceptableMethod>([
   "closeOrder",
   "refund",
   "cancelSubscription",
+  "resumeSubscription",
+  "updateSubscription",
 ]);
+
+const VALID_PRORATION_BEHAVIORS = new Set<ProrationBehavior>([
+  "create_prorations",
+  "always_invoice",
+  "none",
+]);
+
+function normalizeCheckoutBaseUrl(raw: string, provider: string): string {
+  const trimmed = trimString(raw);
+  if (!trimmed) {
+    throw new PaymentError({
+      code: "validation",
+      provider,
+      message:
+        "MockProvider checkoutBaseUrl must be a non-empty http(s) URL or root-relative path.",
+    });
+  }
+  if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
+    let parsed: URL;
+    try {
+      parsed = new URL(trimmed);
+    } catch (cause) {
+      throw new PaymentError({
+        code: "validation",
+        provider,
+        message: `Invalid MockProvider checkoutBaseUrl "${trimmed}".`,
+        cause,
+      });
+    }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      throw new PaymentError({
+        code: "validation",
+        provider,
+        message:
+          "MockProvider checkoutBaseUrl must use http://, https://, or a root-relative / path.",
+      });
+    }
+    return trimmed.replace(/\/+$/, "");
+  }
+  if (trimmed.startsWith("/") && !trimmed.startsWith("//")) {
+    return trimmed.replace(/\/+$/, "");
+  }
+  throw new PaymentError({
+    code: "validation",
+    provider,
+    message: "MockProvider checkoutBaseUrl must start with http://, https://, or a single '/'.",
+  });
+}
 
 const VALID_WEBHOOK_TYPES = new Set<WebhookEventType>([
   "payment.succeeded",
@@ -137,11 +213,13 @@ export class MockProvider implements PaymentProvider {
   private readonly webhookToleranceSeconds: number;
   private readonly maxWebhookBodyBytes: number;
   private readonly now: () => number;
+  private readonly checkoutBaseUrl?: string;
 
   private sequence = 0;
   private requestSequence = 0;
   private readonly ordersByOrderId = new Map<string, PaymentOrder>();
   private readonly orderIdByProviderId = new Map<string, string>();
+  private readonly checkoutRecordsByOrderId = new Map<string, MockCheckoutRecord>();
   private readonly refundsById = new Map<string, RefundResult>();
   private readonly refundIdByProviderId = new Map<string, string>();
   private readonly subscriptionsById = new Map<string, Subscription>();
@@ -179,6 +257,9 @@ export class MockProvider implements PaymentProvider {
     );
     this.maxWebhookBodyBytes = validateMaxBodyBytes(options.maxWebhookBodyBytes, this.name);
     this.now = options.now ?? (() => Date.now());
+    if (options.checkoutBaseUrl !== undefined) {
+      this.checkoutBaseUrl = normalizeCheckoutBaseUrl(options.checkoutBaseUrl, this.name);
+    }
     this.capabilities = freezeCapabilities({
       ...DEFAULT_MOCK_CAPABILITIES,
       ...options.capabilities,
@@ -220,10 +301,28 @@ export class MockProvider implements PaymentProvider {
     this.requestSequence = 0;
     this.ordersByOrderId.clear();
     this.orderIdByProviderId.clear();
+    this.checkoutRecordsByOrderId.clear();
     this.refundsById.clear();
     this.refundIdByProviderId.clear();
     this.subscriptionsById.clear();
     this.queuedFailures.clear();
+  }
+
+  /** Read-only snapshot of stored checkout metadata for an order. */
+  getCheckoutRecord(orderId: string): MockCheckoutRecord | undefined {
+    const trimmed = trimString(orderId);
+    if (!trimmed) return undefined;
+    const record = this.checkoutRecordsByOrderId.get(trimmed);
+    return record ? { ...record } : undefined;
+  }
+
+  /** Read-only snapshot of all mock orders currently stored in memory. */
+  listOrders(): readonly PaymentOrder[] {
+    return Array.from(this.ordersByOrderId.values(), (order) => ({
+      ...order,
+      money: { ...order.money },
+      metadata: { ...order.metadata },
+    }));
   }
 
   private checkIntercept(method: MockInterceptableMethod): void {
@@ -430,6 +529,27 @@ export class MockProvider implements PaymentProvider {
 
     this.ordersByOrderId.set(orderId, order);
     this.orderIdByProviderId.set(providerOrderId, orderId);
+    const subject = trimString(input.subject) ?? productId ?? orderId;
+    const successUrl = trimString(input.successUrl);
+    const cancelUrl = trimString(input.cancelUrl);
+    const notifyUrl = trimString(input.notifyUrl);
+    this.checkoutRecordsByOrderId.set(orderId, {
+      orderId,
+      subject,
+      paymentType,
+      mode,
+      quantity: input.quantity ?? 1,
+      ...(productId ? { productId } : {}),
+      ...(successUrl ? { successUrl } : {}),
+      ...(cancelUrl ? { cancelUrl } : {}),
+      ...(notifyUrl ? { notifyUrl } : {}),
+      createdAt: this.isoNow(),
+    });
+
+    const localCheckoutUrl =
+      this.checkoutBaseUrl !== undefined
+        ? `${this.checkoutBaseUrl}/checkout/${encodeURIComponent(orderId)}`
+        : undefined;
 
     const session: CheckoutSession = {
       provider: this.name,
@@ -437,9 +557,14 @@ export class MockProvider implements PaymentProvider {
       providerOrderId,
       mode,
       ...(mode === "redirect" || mode === "h5"
-        ? { checkoutUrl: `https://checkout.mock.paykeel.test/pay/${providerOrderId}` }
+        ? {
+            checkoutUrl:
+              localCheckoutUrl ?? `https://checkout.mock.paykeel.test/pay/${providerOrderId}`,
+          }
         : {}),
-      ...(mode === "qrcode" ? { qrCodeUrl: `weixin://wxpay/bizpayurl?pr=${providerOrderId}` } : {}),
+      ...(mode === "qrcode"
+        ? { qrCodeUrl: localCheckoutUrl ?? `weixin://wxpay/bizpayurl?pr=${providerOrderId}` }
+        : {}),
       ...(mode === "jsapi"
         ? {
             clientParams: {
@@ -665,6 +790,132 @@ export class MockProvider implements PaymentProvider {
     return { ...sub, metadata: { ...sub.metadata }, requestId: this.nextRequestId() };
   }
 
+  async resumeSubscription(input: ResumeSubscriptionInput): Promise<Subscription> {
+    this.checkIntercept("resumeSubscription");
+    assertCapability(this.name, this.capabilities.subscription, "subscription");
+    validateIdempotencyKey(input.idempotencyKey, this.name);
+
+    const subId = trimString(input.subscriptionId);
+    if (!subId) {
+      throw new PaymentError({
+        code: "validation",
+        provider: this.name,
+        message: "subscriptionId is required for resumeSubscription.",
+      });
+    }
+    const sub = this.subscriptionsById.get(subId);
+    if (!sub) {
+      throw new PaymentError({
+        code: "not_found",
+        provider: this.name,
+        message: `Subscription "${subId}" was not found.`,
+      });
+    }
+    if (sub.status === "canceled") {
+      throw new PaymentError({
+        code: "conflict",
+        provider: this.name,
+        message: `Cannot resume canceled subscription "${subId}".`,
+      });
+    }
+
+    sub.cancelAtPeriodEnd = false;
+    if (sub.status === "paused") {
+      sub.status = "active";
+    }
+    return { ...sub, metadata: { ...sub.metadata }, requestId: this.nextRequestId() };
+  }
+
+  async updateSubscription(input: UpdateSubscriptionInput): Promise<Subscription> {
+    this.checkIntercept("updateSubscription");
+    assertCapability(this.name, this.capabilities.subscription, "subscription");
+    validateIdempotencyKey(input.idempotencyKey, this.name);
+
+    const subId = trimString(input.subscriptionId);
+    if (!subId) {
+      throw new PaymentError({
+        code: "validation",
+        provider: this.name,
+        message: "subscriptionId is required for updateSubscription.",
+      });
+    }
+
+    let productId: string | undefined;
+    if (input.productId !== undefined) {
+      productId = trimString(input.productId);
+      if (!productId) {
+        throw new PaymentError({
+          code: "validation",
+          provider: this.name,
+          message: "productId must be a non-empty string when provided for updateSubscription.",
+        });
+      }
+    }
+
+    validateQuantity(input.quantity, this.name);
+
+    if (
+      input.prorationBehavior !== undefined &&
+      !VALID_PRORATION_BEHAVIORS.has(input.prorationBehavior)
+    ) {
+      throw new PaymentError({
+        code: "validation",
+        provider: this.name,
+        message: `Invalid prorationBehavior "${String(input.prorationBehavior)}". Expected one of: create_prorations, always_invoice, none.`,
+      });
+    }
+
+    const normalizedMetadata = normalizeMetadata(input.metadata, this.name);
+    if (
+      productId === undefined &&
+      input.quantity === undefined &&
+      normalizedMetadata === undefined
+    ) {
+      throw new PaymentError({
+        code: "validation",
+        provider: this.name,
+        message:
+          "At least one of productId, quantity, or metadata must be provided for updateSubscription.",
+      });
+    }
+
+    const sub = this.subscriptionsById.get(subId);
+    if (!sub) {
+      throw new PaymentError({
+        code: "not_found",
+        provider: this.name,
+        message: `Subscription "${subId}" was not found.`,
+      });
+    }
+    if (sub.status === "canceled") {
+      throw new PaymentError({
+        code: "conflict",
+        provider: this.name,
+        message: `Cannot update canceled subscription "${subId}".`,
+      });
+    }
+
+    if (productId !== undefined) {
+      sub.productId = productId;
+    }
+    if (normalizedMetadata !== undefined) {
+      sub.metadata = { ...sub.metadata, ...normalizedMetadata };
+    }
+    const existingRaw = isRecord(sub.raw) ? sub.raw : {};
+    sub.raw = {
+      ...existingRaw,
+      ...(input.quantity !== undefined ? { quantity: input.quantity } : {}),
+      ...(input.prorationBehavior !== undefined
+        ? { prorationBehavior: input.prorationBehavior }
+        : {}),
+      ...(input.subscriptionItemId !== undefined
+        ? { subscriptionItemId: trimString(input.subscriptionItemId) }
+        : {}),
+    };
+
+    return { ...sub, metadata: { ...sub.metadata }, requestId: this.nextRequestId() };
+  }
+
   async createPortalSession(input: CreatePortalSessionInput): Promise<PortalSession> {
     this.checkIntercept("createPortalSession");
     assertCapability(this.name, this.capabilities.customerPortal, "customerPortal");
@@ -828,7 +1079,7 @@ export class MockProvider implements PaymentProvider {
    * Test helper: transitions a pending mock order to `"failed"` and returns
    * a normalized `payment.failed` event ready for webhook dispatch.
    */
-  failOrder(orderId: string): NormalizedWebhookEvent {
+  failOrder(orderId: string, overrides?: Partial<NormalizedWebhookEvent>): NormalizedWebhookEvent {
     const order = this.findOrder({ orderId });
     if (order.status !== "pending") {
       throw new PaymentError({
@@ -853,6 +1104,7 @@ export class MockProvider implements PaymentProvider {
       currency: order.money.currency,
       metadata: { ...order.metadata },
       raw: { mock: true, orderId: order.orderId, failed: true },
+      ...overrides,
     };
   }
 

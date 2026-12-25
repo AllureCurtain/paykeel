@@ -1214,4 +1214,313 @@ describe("@paykeel/provider-creem", () => {
       }),
     ).rejects.toMatchObject({ code: "signature_invalid", provider: "creem" });
   });
+
+  it("resumes subscriptions via POST /v1/subscriptions/{id}/resume and validates inputs and response", async () => {
+    const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      const headers = new Headers(init?.headers);
+      expect(headers.get("Idempotency-Key")).toBeNull();
+      expect(init?.method).toBe("POST");
+      expect(JSON.parse(String(init?.body))).toEqual({});
+
+      if (url.endsWith("/v1/subscriptions/sub_resume_1/resume")) {
+        return new Response(
+          JSON.stringify({
+            id: "sub_resume_1",
+            mode: "test",
+            status: "active",
+            customer: "cust_1",
+            product: { id: "prod_pro", billing_period: "every-month" },
+            metadata: { order_id: "ord_resume_1" },
+          }),
+          {
+            status: 200,
+            headers: { "Content-Type": "application/json", "request-id": "req_resume_1" },
+          },
+        );
+      }
+      if (url.endsWith("/v1/subscriptions/sub_no_id/resume")) {
+        return jsonResponse({ mode: "test", status: "active" });
+      }
+      throw new Error(`Unexpected Creem URL: ${url}`);
+    });
+
+    const creem = createCreemProvider({
+      apiKey: TEST_KEY,
+      webhookSecret: WEBHOOK_SECRET,
+      baseUrl: LOCAL_BASE,
+      fetch: fetchMock,
+    });
+
+    const resumed = await creem.resumeSubscription({
+      subscriptionId: " sub_resume_1 ",
+      idempotencyKey: "ignored-by-creem",
+    });
+    expect(resumed).toMatchObject({
+      provider: "creem",
+      subscriptionId: "sub_resume_1",
+      customerId: "cust_1",
+      productId: "prod_pro",
+      orderId: "ord_resume_1",
+      status: "active",
+      cancelAtPeriodEnd: false,
+      interval: "month",
+      requestId: "req_resume_1",
+    });
+
+    await expect(creem.resumeSubscription({ subscriptionId: "   " })).rejects.toMatchObject({
+      code: "validation",
+      provider: "creem",
+    });
+
+    await expect(creem.resumeSubscription({ subscriptionId: "sub_no_id" })).rejects.toMatchObject({
+      code: "provider_error",
+      provider: "creem",
+    });
+  });
+
+  it("updates subscription plan via /upgrade with prorationBehavior mapping and updates seat quantity with item resolution", async () => {
+    const calls: Array<{ method: string; url: string; body?: unknown }> = [];
+    const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      const headers = new Headers(init?.headers);
+      expect(headers.get("Idempotency-Key")).toBeNull();
+      const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+      calls.push({ method, url, body });
+
+      if (method === "POST" && url.endsWith("/v1/subscriptions/sub_up_1/upgrade")) {
+        return new Response(
+          JSON.stringify({
+            id: "sub_up_1",
+            mode: "test",
+            status: "active",
+            customer: "cust_1",
+            product: { id: body.product_id, billing_period: "every-year" },
+          }),
+          {
+            status: 200,
+            headers: { "Content-Type": "application/json", "request-id": "req_up_1" },
+          },
+        );
+      }
+      if (method === "POST" && url.endsWith("/v1/subscriptions/sub_up_no_id/upgrade")) {
+        return jsonResponse({ mode: "test", status: "active" });
+      }
+      if (method === "GET" && url.includes("/v1/subscriptions?subscription_id=sub_seats_1")) {
+        return jsonResponse({
+          id: "sub_seats_1",
+          mode: "test",
+          status: "active",
+          items: [{ id: "item_single_1", units: 2 }],
+        });
+      }
+      if (method === "GET" && url.includes("/v1/subscriptions?subscription_id=sub_seats_obj")) {
+        return jsonResponse({
+          id: "sub_seats_obj",
+          mode: "test",
+          status: "active",
+          item: { id: "item_obj_1" },
+        });
+      }
+      if (method === "GET" && url.includes("/v1/subscriptions?subscription_id=sub_multi_1")) {
+        return jsonResponse({
+          id: "sub_multi_1",
+          mode: "test",
+          status: "active",
+          items: [{ id: "item_a" }, { id: "item_b" }],
+        });
+      }
+      if (method === "GET" && url.includes("/v1/subscriptions?subscription_id=sub_no_items")) {
+        return jsonResponse({
+          id: "sub_no_items",
+          mode: "test",
+          status: "active",
+          items: [],
+        });
+      }
+      if (method === "POST" && url.endsWith("/v1/subscriptions/sub_seats_1")) {
+        return new Response(
+          JSON.stringify({
+            id: "sub_seats_1",
+            mode: "test",
+            status: "active",
+            customer: "cust_seats",
+          }),
+          {
+            status: 200,
+            headers: { "Content-Type": "application/json", "request-id": "req_seats_1" },
+          },
+        );
+      }
+      if (method === "POST" && url.endsWith("/v1/subscriptions/sub_seats_obj")) {
+        return jsonResponse({ id: "sub_seats_obj", mode: "test", status: "active" });
+      }
+      if (method === "POST" && url.endsWith("/v1/subscriptions/sub_explicit_1")) {
+        return jsonResponse({ id: "sub_explicit_1", mode: "test", status: "active" });
+      }
+      if (method === "POST" && url.endsWith("/v1/subscriptions/sub_qty_no_id")) {
+        return jsonResponse({ mode: "test", status: "active" });
+      }
+      throw new Error(`Unexpected Creem call: ${method} ${url}`);
+    });
+
+    const creem = createCreemProvider({
+      apiKey: TEST_KEY,
+      webhookSecret: WEBHOOK_SECRET,
+      baseUrl: LOCAL_BASE,
+      fetch: fetchMock,
+    });
+
+    // Plan upgrades with each prorationBehavior mapping + omitted prorationBehavior
+    const behaviors = [
+      ["always_invoice", "proration-charge-immediately"],
+      ["create_prorations", "proration-charge"],
+      ["none", "proration-none"],
+    ] as const;
+
+    for (const [behavior, expected] of behaviors) {
+      calls.length = 0;
+      const upgraded = await creem.updateSubscription({
+        subscriptionId: "sub_up_1",
+        productId: "prod_enterprise",
+        prorationBehavior: behavior,
+      });
+      expect(upgraded.subscriptionId).toBe("sub_up_1");
+      expect(upgraded.productId).toBe("prod_enterprise");
+      expect(upgraded.interval).toBe("year");
+      expect(upgraded.requestId).toBe("req_up_1");
+      expect(calls).toEqual([
+        {
+          method: "POST",
+          url: `${LOCAL_BASE}/v1/subscriptions/sub_up_1/upgrade`,
+          body: { product_id: "prod_enterprise", update_behavior: expected },
+        },
+      ]);
+    }
+
+    calls.length = 0;
+    await creem.updateSubscription({
+      subscriptionId: "sub_up_1",
+      productId: "prod_pro",
+    });
+    expect(calls[0]?.body).toEqual({ product_id: "prod_pro" });
+
+    // Quantity auto-resolving single item from `items` array via GET
+    calls.length = 0;
+    const seatSub = await creem.updateSubscription({
+      subscriptionId: "sub_seats_1",
+      quantity: 5,
+      prorationBehavior: "create_prorations",
+    });
+    expect(seatSub.subscriptionId).toBe("sub_seats_1");
+    expect(seatSub.requestId).toBe("req_seats_1");
+    expect(calls).toEqual([
+      {
+        method: "GET",
+        url: `${LOCAL_BASE}/v1/subscriptions?subscription_id=sub_seats_1`,
+        body: undefined,
+      },
+      {
+        method: "POST",
+        url: `${LOCAL_BASE}/v1/subscriptions/sub_seats_1`,
+        body: {
+          items: [{ id: "item_single_1", units: 5 }],
+          update_behavior: "proration-charge",
+        },
+      },
+    ]);
+
+    // Quantity auto-resolving single item from `item` object via GET
+    calls.length = 0;
+    await creem.updateSubscription({
+      subscriptionId: "sub_seats_obj",
+      quantity: 3,
+    });
+    expect(calls[1]?.body).toEqual({
+      items: [{ id: "item_obj_1", units: 3 }],
+    });
+
+    // Quantity with explicit subscriptionItemId skips GET
+    calls.length = 0;
+    await creem.updateSubscription({
+      subscriptionId: "sub_explicit_1",
+      subscriptionItemId: "item_explicit_99",
+      quantity: 10,
+      prorationBehavior: "none",
+    });
+    expect(calls).toEqual([
+      {
+        method: "POST",
+        url: `${LOCAL_BASE}/v1/subscriptions/sub_explicit_1`,
+        body: {
+          items: [{ id: "item_explicit_99", units: 10 }],
+          update_behavior: "proration-none",
+        },
+      },
+    ]);
+
+    // Rejects multi-item without subscriptionItemId
+    await expect(
+      creem.updateSubscription({ subscriptionId: "sub_multi_1", quantity: 4 }),
+    ).rejects.toMatchObject({ code: "validation", provider: "creem" });
+
+    // Missing resolvable item id -> provider_error
+    await expect(
+      creem.updateSubscription({ subscriptionId: "sub_no_items", quantity: 4 }),
+    ).rejects.toMatchObject({ code: "provider_error", provider: "creem" });
+
+    // Missing response data.id on upgrade and quantity update -> provider_error
+    await expect(
+      creem.updateSubscription({ subscriptionId: "sub_up_no_id", productId: "prod_2" }),
+    ).rejects.toMatchObject({ code: "provider_error", provider: "creem" });
+    await expect(
+      creem.updateSubscription({
+        subscriptionId: "sub_qty_no_id",
+        subscriptionItemId: "item_1",
+        quantity: 2,
+      }),
+    ).rejects.toMatchObject({ code: "provider_error", provider: "creem" });
+
+    // Financial safety & input validations
+    await expect(
+      creem.updateSubscription({
+        subscriptionId: "sub_up_1",
+        productId: "prod_2",
+        quantity: 3,
+      }),
+    ).rejects.toMatchObject({ code: "validation", provider: "creem" });
+
+    await expect(
+      creem.updateSubscription({
+        subscriptionId: "sub_up_1",
+        productId: "prod_2",
+        metadata: { tier: "enterprise" },
+      }),
+    ).rejects.toMatchObject({ code: "unsupported", provider: "creem" });
+
+    await expect(creem.updateSubscription({ subscriptionId: "sub_up_1" })).rejects.toMatchObject({
+      code: "validation",
+      provider: "creem",
+    });
+
+    await expect(
+      creem.updateSubscription({ subscriptionId: "   ", productId: "prod_2" }),
+    ).rejects.toMatchObject({ code: "validation", provider: "creem" });
+
+    await expect(
+      creem.updateSubscription({
+        subscriptionId: "sub_up_1",
+        productId: "prod_2",
+        prorationBehavior: "invalid_mode" as unknown as "none",
+      }),
+    ).rejects.toMatchObject({ code: "validation", provider: "creem" });
+
+    await expect(
+      creem.updateSubscription({
+        subscriptionId: "sub_up_1",
+        quantity: 0,
+      }),
+    ).rejects.toMatchObject({ code: "validation", provider: "creem" });
+  });
 });

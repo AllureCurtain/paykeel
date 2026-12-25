@@ -877,4 +877,192 @@ describe("@paykeel/testing — MockProvider & signed webhook suite", () => {
       expect.objectContaining({ code: "not_found", provider: "mock" }),
     );
   });
+
+  it("supports checkoutBaseUrl, getCheckoutRecord, listOrders, and failOrder overrides", async () => {
+    const baseMs = Date.parse("2026-12-24T12:00:00.000Z");
+    const provider = new MockProvider({
+      checkoutBaseUrl: "http://localhost:3000/api/dev/paykeel/",
+      now: () => baseMs,
+    });
+
+    const redirectSession = await provider.createCheckout({
+      orderId: "ord/special 1",
+      money: { amount: 1999, currency: "USD" },
+      subject: "Starter Plan",
+      mode: "redirect",
+      quantity: 3,
+      productId: "prod_starter",
+      successUrl: "https://app.test/success",
+      cancelUrl: "https://app.test/cancel",
+      notifyUrl: "https://app.test/webhooks/mock",
+    });
+    expect(redirectSession.checkoutUrl).toBe(
+      "http://localhost:3000/api/dev/paykeel/checkout/ord%2Fspecial%201",
+    );
+
+    const qrSession = await provider.createCheckout({
+      orderId: "ord_qr_local",
+      money: { amount: 800, currency: "CNY" },
+      subject: "QR Item",
+      mode: "qrcode",
+    });
+    expect(qrSession.qrCodeUrl).toBe("http://localhost:3000/api/dev/paykeel/checkout/ord_qr_local");
+
+    const record = provider.getCheckoutRecord("ord/special 1");
+    expect(record).toEqual({
+      orderId: "ord/special 1",
+      subject: "Starter Plan",
+      paymentType: "one_time",
+      mode: "redirect",
+      quantity: 3,
+      productId: "prod_starter",
+      successUrl: "https://app.test/success",
+      cancelUrl: "https://app.test/cancel",
+      notifyUrl: "https://app.test/webhooks/mock",
+      createdAt: new Date(baseMs).toISOString(),
+    });
+    expect(provider.getCheckoutRecord("   ")).toBeUndefined();
+    expect(provider.getCheckoutRecord("missing")).toBeUndefined();
+
+    const orders = provider.listOrders();
+    expect(orders).toHaveLength(2);
+    expect(orders.map((o) => o.orderId)).toEqual(["ord/special 1", "ord_qr_local"]);
+
+    const failEvt = provider.failOrder("ord_qr_local", {
+      eventId: "evt_custom_fail_1",
+      raw: { reason: "insufficient_funds" },
+    });
+    expect(failEvt.type).toBe("payment.failed");
+    expect(failEvt.eventId).toBe("evt_custom_fail_1");
+    expect(failEvt.raw).toEqual({ reason: "insufficient_funds" });
+
+    provider.reset();
+    expect(provider.getCheckoutRecord("ord/special 1")).toBeUndefined();
+    expect(provider.listOrders()).toEqual([]);
+
+    // Root-relative checkoutBaseUrl & invalid values
+    const relProvider = new MockProvider({ checkoutBaseUrl: "/api/dev/paykeel/" });
+    const h5Session = await relProvider.createCheckout({
+      orderId: "ord_rel_1",
+      money: { amount: 500, currency: "USD" },
+      subject: "Relative H5",
+      mode: "h5",
+    });
+    expect(h5Session.checkoutUrl).toBe("/api/dev/paykeel/checkout/ord_rel_1");
+
+    expect(() => new MockProvider({ checkoutBaseUrl: "   " })).toThrowError(
+      expect.objectContaining({ code: "validation" }),
+    );
+    expect(() => new MockProvider({ checkoutBaseUrl: "javascript:alert(1)" })).toThrowError(
+      expect.objectContaining({ code: "validation" }),
+    );
+    expect(() => new MockProvider({ checkoutBaseUrl: "//evil.test/checkout" })).toThrowError(
+      expect.objectContaining({ code: "validation" }),
+    );
+  });
+
+  it("supports resumeSubscription and updateSubscription with validation, conflict, capability, and fault injection", async () => {
+    const provider = new MockProvider();
+    await provider.createCheckout({
+      orderId: "ord_sub_mgmt",
+      money: { amount: 2900, currency: "USD" },
+      subject: "Pro Monthly",
+      paymentType: "subscription",
+      productId: "price_pro_monthly",
+      interval: "month",
+      metadata: { team: "alpha" },
+    });
+
+    const order = await provider.getOrder({ orderId: "ord_sub_mgmt" });
+    const subId = order.subscriptionId!;
+
+    // Schedule cancel at period end, then resume
+    const scheduled = await provider.cancelSubscription({
+      subscriptionId: subId,
+      cancelAtPeriodEnd: true,
+    });
+    expect(scheduled.cancelAtPeriodEnd).toBe(true);
+
+    const resumed = await provider.resumeSubscription({
+      subscriptionId: subId,
+      idempotencyKey: "idem_resume_1",
+    });
+    expect(resumed.status).toBe("active");
+    expect(resumed.cancelAtPeriodEnd).toBe(false);
+    expect(resumed.requestId).toBeDefined();
+
+    // Update subscription productId, quantity, prorationBehavior, metadata
+    const updated = await provider.updateSubscription({
+      subscriptionId: subId,
+      productId: "price_team_monthly",
+      quantity: 5,
+      prorationBehavior: "always_invoice",
+      metadata: { seatTier: "business" },
+      idempotencyKey: "idem_update_1",
+    });
+    expect(updated.productId).toBe("price_team_monthly");
+    expect(updated.metadata).toEqual({ team: "alpha", seatTier: "business" });
+    expect(updated.raw).toMatchObject({
+      quantity: 5,
+      prorationBehavior: "always_invoice",
+    });
+    expect(updated.requestId).toBeDefined();
+
+    // Fault injection marks network_error as isWriteUnknown: true for write methods
+    provider.failNext("resumeSubscription", "network_error");
+    await expect(provider.resumeSubscription({ subscriptionId: subId })).rejects.toMatchObject({
+      code: "network_error",
+      isWriteUnknown: true,
+    });
+
+    provider.failNext("updateSubscription", "network_error");
+    await expect(
+      provider.updateSubscription({ subscriptionId: subId, quantity: 6 }),
+    ).rejects.toMatchObject({
+      code: "network_error",
+      isWriteUnknown: true,
+    });
+
+    // Validation & not_found edges
+    await expect(provider.resumeSubscription({ subscriptionId: "  " })).rejects.toMatchObject({
+      code: "validation",
+    });
+    await expect(
+      provider.resumeSubscription({ subscriptionId: "sub_missing" }),
+    ).rejects.toMatchObject({ code: "not_found" });
+    await expect(provider.updateSubscription({ subscriptionId: subId })).rejects.toMatchObject({
+      code: "validation",
+    });
+    await expect(
+      provider.updateSubscription({ subscriptionId: subId, productId: "   " }),
+    ).rejects.toMatchObject({ code: "validation" });
+    await expect(
+      provider.updateSubscription({
+        subscriptionId: subId,
+        quantity: 2,
+        prorationBehavior: "invalid_mode" as unknown as "none",
+      }),
+    ).rejects.toMatchObject({ code: "validation" });
+    await expect(
+      provider.updateSubscription({ subscriptionId: "sub_missing", quantity: 2 }),
+    ).rejects.toMatchObject({ code: "not_found" });
+
+    // Terminal canceled subscription rejects both resumeSubscription and updateSubscription with conflict
+    await provider.cancelSubscription({ subscriptionId: subId, cancelAtPeriodEnd: false });
+    await expect(provider.resumeSubscription({ subscriptionId: subId })).rejects.toMatchObject({
+      code: "conflict",
+    });
+    await expect(
+      provider.updateSubscription({ subscriptionId: subId, quantity: 2 }),
+    ).rejects.toMatchObject({ code: "conflict" });
+
+    // Capability gating when subscription capability is disabled
+    const noSub = new MockProvider({ capabilities: { subscription: false } });
+    await expect(noSub.resumeSubscription({ subscriptionId: "sub_1" })).rejects.toMatchObject({
+      code: "unsupported",
+    });
+    await expect(
+      noSub.updateSubscription({ subscriptionId: "sub_1", quantity: 2 }),
+    ).rejects.toMatchObject({ code: "unsupported" });
+  });
 });

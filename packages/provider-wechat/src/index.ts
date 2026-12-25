@@ -24,7 +24,9 @@ import {
   type PortalSession,
   type RefundInput,
   type RefundResult,
+  type ResumeSubscriptionInput,
   type Subscription,
+  type UpdateSubscriptionInput,
   type WebhookInput,
 } from "@paykeel/core";
 import {
@@ -913,6 +915,24 @@ export function createWechatPayProvider(config: WechatPayProviderConfig): Paymen
       },
 
       async cancelSubscription(_input: CancelSubscriptionInput): Promise<Subscription> {
+        assertCapability(WECHAT_PROVIDER_NAME, WECHATPAY_CAPABILITIES.subscription, "subscription");
+        throw new PaymentError({
+          code: "unsupported",
+          provider: WECHAT_PROVIDER_NAME,
+          message: "Unsupported.",
+        });
+      },
+
+      async resumeSubscription(_input: ResumeSubscriptionInput): Promise<Subscription> {
+        assertCapability(WECHAT_PROVIDER_NAME, WECHATPAY_CAPABILITIES.subscription, "subscription");
+        throw new PaymentError({
+          code: "unsupported",
+          provider: WECHAT_PROVIDER_NAME,
+          message: "Unsupported.",
+        });
+      },
+
+      async updateSubscription(_input: UpdateSubscriptionInput): Promise<Subscription> {
         assertCapability(WECHAT_PROVIDER_NAME, WECHATPAY_CAPABILITIES.subscription, "subscription");
         throw new PaymentError({
           code: "unsupported",
