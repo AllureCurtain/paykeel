@@ -12,3 +12,4 @@ coverage/
 !.env.sandbox.example
 .dev.vars
 !.dev.vars.example
+.sandbox-runs/

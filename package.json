@@ -23,6 +23,7 @@
     "test:coverage": "vitest run --coverage",
     "test:workers": "vitest run --config vitest.workers.config.ts",
     "test:dist": "node scripts/test-dist-smoke.mjs",
+    "sandbox:status": "node scripts/sandbox/status.mjs",
     "changeset": "changeset",
     "version-packages": "changeset version && pnpm run lint:fix",
     "release": "pnpm run check && changeset publish",
