@@ -1,4 +1,4 @@
-import type { ProviderCapabilities } from "./capabilities.js";
+import type { CheckoutMode, ProviderCapabilities } from "./capabilities.js";
 import { createPaymentClient } from "./client.js";
 import { PaymentError } from "./errors.js";
 import type {
@@ -12,6 +12,7 @@ import type {
   GetRefundInput,
   GetSubscriptionInput,
   NormalizedWebhookEvent,
+  PaymentIntentType,
   PaymentOrder,
   PaymentProvider,
   PortalSession,
@@ -30,6 +31,11 @@ export interface PaymentChannelDescriptor {
   readonly key: string;
   readonly provider: string;
   readonly capabilities: Readonly<ProviderCapabilities>;
+}
+
+export interface ChannelEligibilityFilter {
+  readonly paymentType?: PaymentIntentType;
+  readonly checkoutMode?: CheckoutMode;
 }
 
 export interface PaymentRouterOptions<K extends string = string> {
@@ -67,6 +73,11 @@ export interface PaymentRouter<
   capabilities(key?: ProviderRouteKey<TProviders>): Readonly<ProviderCapabilities>;
   /** Returns a frozen list of registered channel descriptors in registration order. */
   listChannels(): readonly PaymentChannelDescriptor[];
+  /**
+   * Returns a frozen list of registered channel descriptors matching the optional
+   * `paymentType` and `checkoutMode` eligibility criteria, preserving registration order.
+   */
+  listEligibleChannels(filter?: ChannelEligibilityFilter): readonly PaymentChannelDescriptor[];
   createCheckout(
     key: ProviderRouteKey<TProviders>,
     input: CreateCheckoutInput,
@@ -250,6 +261,27 @@ export function createPaymentRouter<TProviders extends Record<string, PaymentPro
     },
     listChannels(): readonly PaymentChannelDescriptor[] {
       return frozenChannels;
+    },
+    listEligibleChannels(filter?: ChannelEligibilityFilter): readonly PaymentChannelDescriptor[] {
+      if (!filter || (filter.paymentType === undefined && filter.checkoutMode === undefined)) {
+        return frozenChannels;
+      }
+      const matched = frozenChannels.filter((channel) => {
+        if (filter.paymentType === "subscription" && !channel.capabilities.subscription) {
+          return false;
+        }
+        if (filter.paymentType === "one_time" && !channel.capabilities.oneTimePayment) {
+          return false;
+        }
+        if (
+          filter.checkoutMode !== undefined &&
+          !channel.capabilities.checkoutModes.includes(filter.checkoutMode)
+        ) {
+          return false;
+        }
+        return true;
+      });
+      return Object.freeze(matched);
     },
     createCheckout(
       key: ProviderRouteKey<TProviders>,
