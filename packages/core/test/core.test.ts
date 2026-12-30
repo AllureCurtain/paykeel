@@ -1434,5 +1434,84 @@ describe("@paykeel/core — currency exponents, requestId tracking, safe seriali
     expect(() => compactProviders({ stripe: undefined, " stripe ": stripeStub })).toThrowError(
       expect.objectContaining({ code: "validation" }),
     );
+
+    // listEligibleChannels() filters by paymentType and checkoutMode while preserving order
+    const stripeOnlyRedirect: PaymentProvider = {
+      ...stripeStub,
+      capabilities: freezeCapabilities({
+        checkoutModes: ["redirect"],
+        oneTimePayment: true,
+        subscription: true,
+        customerPortal: true,
+        refund: true,
+        closeOrder: true,
+        webhookVerify: "hmac-sha256",
+      }),
+    };
+    const alipayQrRedirect: PaymentProvider = {
+      ...alipayStub,
+      capabilities: freezeCapabilities({
+        checkoutModes: ["qrcode", "redirect"],
+        oneTimePayment: true,
+        subscription: false,
+        customerPortal: false,
+        refund: true,
+        closeOrder: true,
+        webhookVerify: "rsa-sha256",
+      }),
+    };
+    const wechatStub: PaymentProvider = {
+      ...makeStubProvider("wechat", false),
+      capabilities: freezeCapabilities({
+        checkoutModes: ["qrcode", "jsapi", "h5"],
+        oneTimePayment: true,
+        subscription: false,
+        customerPortal: false,
+        refund: true,
+        closeOrder: true,
+        webhookVerify: "rsa-sha256+aes-256-gcm",
+      }),
+    };
+
+    const eligibilityRouter = createPaymentRouter({
+      stripe: stripeOnlyRedirect,
+      alipay: alipayQrRedirect,
+      wechat: wechatStub,
+    });
+
+    const allEligible = eligibilityRouter.listEligibleChannels();
+    expect(allEligible).toBe(eligibilityRouter.listChannels());
+    expect(allEligible.map((c) => c.key)).toEqual(["stripe", "alipay", "wechat"]);
+    expect(eligibilityRouter.listEligibleChannels({}).map((c) => c.key)).toEqual([
+      "stripe",
+      "alipay",
+      "wechat",
+    ]);
+
+    const subChannels = eligibilityRouter.listEligibleChannels({ paymentType: "subscription" });
+    expect(Object.isFrozen(subChannels)).toBe(true);
+    expect(subChannels.map((c) => c.key)).toEqual(["stripe"]);
+
+    const oneTimeChannels = eligibilityRouter.listEligibleChannels({ paymentType: "one_time" });
+    expect(oneTimeChannels.map((c) => c.key)).toEqual(["stripe", "alipay", "wechat"]);
+
+    const qrChannels = eligibilityRouter.listEligibleChannels({ checkoutMode: "qrcode" });
+    expect(qrChannels.map((c) => c.key)).toEqual(["alipay", "wechat"]);
+
+    const h5Channels = eligibilityRouter.listEligibleChannels({ checkoutMode: "h5" });
+    expect(h5Channels.map((c) => c.key)).toEqual(["wechat"]);
+
+    const subQrChannels = eligibilityRouter.listEligibleChannels({
+      paymentType: "subscription",
+      checkoutMode: "qrcode",
+    });
+    expect(Object.isFrozen(subQrChannels)).toBe(true);
+    expect(subQrChannels).toEqual([]);
+
+    const oneTimeRedirectChannels = eligibilityRouter.listEligibleChannels({
+      paymentType: "one_time",
+      checkoutMode: "redirect",
+    });
+    expect(oneTimeRedirectChannels.map((c) => c.key)).toEqual(["stripe", "alipay"]);
   });
 });

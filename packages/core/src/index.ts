@@ -54,6 +54,14 @@ export {
   parseMoney,
 } from "./money.js";
 export {
+  encodeQrMatrix,
+  type QrErrorCorrectionLevel,
+  type QrMatrix,
+  type QrSvgOptions,
+  renderQrSvg,
+} from "./qrcode.js";
+export {
+  type ChannelEligibilityFilter,
   compactProviders,
   createPaymentRouter,
   type PaymentChannelDescriptor,
