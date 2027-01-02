@@ -1,5 +1,5 @@
 import { getDevCheckoutHandler, isMockCheckoutEnabled } from "../../../../../lib/paykeel";
-import { POST as handleWebhookPost } from "../../webhooks/[provider]/route";
+import { POST as handleWebhookPost } from "../../../webhooks/[provider]/route";
 
 export const dynamic = "force-dynamic";
 

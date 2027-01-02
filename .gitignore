@@ -1,6 +1,8 @@
 node_modules/
 dist/
 coverage/
+.next/
+examples/nextjs-app-router/next-env.d.ts
 .wrangler/
 .mf/
 *.tsbuildinfo

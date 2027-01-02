@@ -8,7 +8,13 @@
 PAYKEEL_MOCK=true
 
 PUBLIC_ORIGIN=http://localhost:8787
+# Admin/integration bearer token protecting /api/admin/*, /api/orders/:channel/close,
+# /api/refunds*, /api/subscriptions/*, and /api/portal. Never expose to browser code.
 API_AUTH_TOKEN=replace-with-a-long-random-secret-token
+# JSON mapping each user-scoped bearer token to its application user ID for
+# /api/checkout, /api/orders/:channel, and /api/subscription-status/:subscriptionId.
+# User tokens are rejected (401) on admin routes.
+API_USER_TOKENS={"replace-with-user-token":"demo-user"}
 
 # Stripe (Test Mode)
 STRIPE_SECRET_KEY=sk_test_...

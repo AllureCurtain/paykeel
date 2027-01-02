@@ -47,6 +47,12 @@ export const PRODUCT_CATALOG: Readonly<Record<string, CatalogProduct>> = {
     money: parseMoney("68.00", "CNY"),
     passDays: 30,
   },
+  credit_pack_cny: {
+    sku: "credit_pack_cny",
+    name: "CNY Credit Pack",
+    paymentType: "one_time",
+    money: parseMoney("99.00", "CNY"),
+  },
 };
 
 export function isMockCheckoutEnabled(): boolean {
@@ -178,6 +184,10 @@ export function getDevCheckoutHandler(
   return state.devCheckoutHandler;
 }
 
+export function resetPaykeelStateForTesting(): void {
+  delete globalForPaykeel.__paykeelState;
+}
+
 export interface WebhookTxContext {
   markOrderSucceeded(event: NormalizedWebhookEvent): Promise<void>;
   extendSubscription(event: NormalizedWebhookEvent): Promise<void>;
@@ -185,7 +195,7 @@ export interface WebhookTxContext {
   markOrderClosed(event: NormalizedWebhookEvent): Promise<void>;
   recordRefundSucceeded(event: NormalizedWebhookEvent): Promise<void>;
   syncSubscriptionState(event: NormalizedWebhookEvent): Promise<void>;
-  flagDispute(event: NormalizedWebhookEvent): Promise<void>;
+  recordRiskEvent(event: NormalizedWebhookEvent): Promise<void>;
 }
 
 /**
@@ -218,6 +228,12 @@ export const webhookEventDispatcher = createWebhookEventDispatcher<WebhookTxCont
     await tx.syncSubscriptionState(event);
   },
   "dispute.created": async (event, tx) => {
-    await tx.flagDispute(event);
+    await tx.recordRiskEvent(event);
+  },
+  "dispute.closed": async (event, tx) => {
+    await tx.recordRiskEvent(event);
+  },
+  "fraud.warning": async (event, tx) => {
+    await tx.recordRiskEvent(event);
   },
 });
