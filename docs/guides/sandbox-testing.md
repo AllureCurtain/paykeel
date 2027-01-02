@@ -108,21 +108,21 @@ node scripts/sandbox/wechat.mjs
   - [ ] 部分退款后查单 `trade_state: "REFUND"`（映射 `status: "refunded"`、`refundedAmount: undefined`）——确认业务侧未误判为全额退款
   - [ ] 全额退款与退款查单终态一致，公网 HTTPS 隧道回调在 Cloudflare 自定义域名 + WAF Skip 规则下稳定可达
 
-## 6. 当前验收状态与待补验证清单（2026-12-26 更新）
+## 6. 当前验收状态与待补验证清单（2027-01-02 更新）
 
 ### 已通过的验证（均可在 `.sandbox-runs/` 或 `pnpm run sandbox:status` 回溯）
 
-- [x] **全量工程与双运行时门禁**：`pnpm run check` + `pnpm run check:ts5` 全绿（Biome / tsdown / tsc / AST 边缘纯净扫描 / Node & Cloudflare `workerd` 无 `nodejs_compat` 各 146 tests / dist ESM / `publint --strict` + `attw` / `wrangler deploy --dry-run` / TS 5.x `.d.ts`）
-- [x] **Stripe（Test Mode）**：一次性与订阅 Checkout / 查单 / 关单复查 `closed` / 真实测试卡支付 Webhook（含 `invoice.paid`、忽略重复事件）/ 退款与 `getRefund` / 客户门户（`createPortalSession`）；2026-12-26 已在真实 Test Mode 复验 `2026-11-18.endive`、`integration_identifier`、`invoiceCreation`、`allowPromotionCodes`、`dispute.created` 分发与 `requestId` 记录
-- [x] **Creem（Test Mode）**：一次性与按月订阅 Checkout / `getOrder`（`ch_...` 与 `tran_...`）/ 公网 HTTPS 隧道真实 `creem-signature` Webhook（订阅重复 `checkout.completed` 被忽略、仅 `subscription.paid` 触发一次入账）/ `getSubscription` / 客户门户 / 周期末与立即取消；2026-12-26 已复验 `diagnoseCreemConfig`、`ord_` 前缀拒绝、能力门控与 `dispute.created` 分发
-- [x] **Alipay Sandbox（OpenAPI V3）**：V3 `precreate` + `closeOrder` / `page.pay` 与 `wap.pay` 签链 / 沙箱付款与公网 HTTPS 隧道真实 RSA2 异步通知（`TRADE_SUCCESS` 与退款回调、`"success"` 应答）/ 部分与全额退款 / `getRefund` / `getOrder`；2026-12-26 已复验 `diagnoseAlipayConfig`、`providerOptions.alipay.target` 与 `Alipay-Trace-Id` 记录
+- [x] **全量工程与双运行时门禁**：`pnpm run check` + `pnpm run check:ts5` + `pnpm run test:coverage` + Next.js 示例 `next build` 全绿（Biome / tsdown / tsc / AST 边缘纯净扫描 / Node 165 tests & Cloudflare `workerd` 无 `nodejs_compat` 157 tests / dist ESM / `publint --strict` + `attw` / `wrangler deploy --dry-run` / TS 5.x `.d.ts`）
+- [x] **Stripe（Test Mode）**：一次性与订阅 Checkout / 查单 / 关单复查 `closed` / 真实测试卡支付 Webhook（含 `invoice.paid`、忽略重复事件）/ 退款与 `getRefund` / 客户门户（`createPortalSession`）；2027-01-02 已在真实 Test Mode（`2026-11-18.endive`）实测通过 `basil+` 订阅发票 `getOrder("in_...")` -> 部分退款 `refund("in_...")` -> `getRefund()` -> 复查 `partially_refunded`（`refundedAmount`），以及完整订阅生命周期 `getSubscription` -> `cancelSubscription(cancelAtPeriodEnd: true)` -> `resumeSubscription` -> `updateSubscription(productId + quantity + metadata)` -> 立即取消（`stripe.mjs` 8/8 全绿、0 跳过）
+- [x] **Creem（Test Mode）**：一次性与按月订阅 Checkout / `getOrder`（`ch_...` 与 `tran_...`）/ 公网 HTTPS 隧道真实 `creem-signature` Webhook（订阅重复 `checkout.completed` 被忽略、仅 `subscription.paid` 触发一次入账）/ `getSubscription` / 客户门户 / 周期末与立即取消；2027-01-02 已复验 `diagnoseCreemConfig`、`ord_` 前缀拒绝、能力门控、`getSubscription` 与 `dispute.created` 分发（`creem.mjs` 8/8 全绿、0 跳过）
+- [x] **Alipay Sandbox（OpenAPI V3）**：V3 `precreate` + `closeOrder` / `page.pay` 与 `wap.pay` 签链 / 沙箱付款与公网 HTTPS 隧道真实 RSA2 异步通知（`TRADE_SUCCESS` 与退款回调、`"success"` 应答）/ 部分与全额退款 / `getRefund` / `getOrder`；2027-01-02 已复验 `diagnoseAlipayConfig`、`providerOptions.alipay.target` 与 `Alipay-Trace-Id` 记录（`alipay.mjs` 6/6 全绿、0 跳过）
 - [x] **本地安全与忽略规则**：确认 `.env.sandbox`、`.sandbox-runs/` 与 `examples/cloudflare-worker/.dev.vars` 未被 Git 追踪
 
 ### 尚未完成的待补验证（后续按条件逐项收口）
 
 1. **免费沙箱增量特性补测（无需主体/费用，随时可补）**
-   - [ ] **Stripe Test Mode 订阅恢复/变更 & `basil+` 退款实测**：用真实测试订阅 ID 运行 `node scripts/sandbox/stripe.mjs --subscription sub_... --test-sub-lifecycle`，并实测一次订阅 `cs_...` / `in_...` 的 `refund()` + `getRefund()`
-   - [ ] **Creem Test Mode 订阅恢复/升级实测**：用真实测试订阅 ID 运行 `node scripts/sandbox/creem.mjs --subscription sub_... --test-sub-lifecycle`，并实测一次 `updateSubscription()`（`/upgrade` 切换商品 + `quantity` 席位变更）
+   - [x] **Stripe Test Mode 订阅恢复/变更 & `basil+` 退款实测**：已于 2027-01-02 实测通过 `getOrder("in_...")`、`refund("in_...")`、`getRefund()`、`cancelSubscription(scheduled)`、`resumeSubscription()` 与 `updateSubscription(productId + quantity + metadata)`
+   - [ ] **Creem Test Mode 订阅恢复/升级实测**：当前测试账号已有订阅已处于 `canceled` 终态；新建一个测试订阅后运行 `node scripts/sandbox/creem.mjs --subscription sub_... --test-sub-lifecycle`，并实测一次 `updateSubscription()`（`/upgrade` 切换商品 + `quantity` 席位变更）
 2. **海外 Live 真钱最小额闭环（待具备对应主体/收费站点并通过审核后执行）**
    - [ ] **Creem Live（约 `$1.00` 最低额）**：前提为拥有上线在自定义域名的真实收费产品站（含清晰定价、Terms/Privacy/Refund Policy 与匹配的支持邮箱）并通过 Creem Store KYC 审核（注：Creem 按**一网站一 Store** 审核，同一网站下的多个产品/套餐无需重复过审；不同域名的新收费站需建新 Store 单独过审，提现账户可复用）-> 创建细粒度权限 Live API Key + 公网 HTTPS Webhook -> 跑 `CREEM_CONFIRM_LIVE_CALL=true node scripts/sandbox/creem.mjs --live --keep-open` -> 真实付款 + 验证公网 `creem-signature` Webhook -> `--live --reconcile` -> 后台手动退款并验证 `refund.created` Webhook
    - [ ] **Stripe Live（`$0.50 USD` 最低额）**：前提为具备 Stripe 支持主体（如香港/海外公司及提现银行账户）并激活 Live（账号 2FA + Passkey 已于 2026-12-26 开启）-> 创建最小权限 `rk_live_...` 密钥 + Live Webhook -> 跑 `STRIPE_CONFIRM_LIVE_CALL=true node scripts/sandbox/stripe.mjs --live --keep-open --amount 50` -> 实付 + 验证公网 Webhook -> `--live --reconcile` -> `--live --refund` 验证 `refund()` + `getRefund()`

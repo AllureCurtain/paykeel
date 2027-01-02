@@ -1,6 +1,7 @@
 import { Hono } from "hono";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
 import {
+  type CheckoutSession,
   compactProviders,
   createPaymentRouter,
   createWebhookEventDispatcher,
@@ -41,6 +42,8 @@ export interface D1LikeResult {
 export interface D1LikeStatement {
   bind(...values: unknown[]): D1LikeStatement;
   run(): Promise<D1LikeResult>;
+  first?<T = Record<string, unknown>>(): Promise<T | null>;
+  all?<T = Record<string, unknown>>(): Promise<{ results?: T[] }>;
 }
 
 export interface D1LikeDatabase {
@@ -53,8 +56,10 @@ export interface WorkerEnv {
   PAYKEEL_MOCK?: string;
   /** Public HTTPS origin for checkout redirects and Alipay / WeChat Pay default notify_url. */
   PUBLIC_ORIGIN?: string;
-  /** Shared bearer token protecting internal billing API routes (`/api/checkout`, `/api/orders/*`, `/api/refunds/*`, `/api/subscriptions/*`, `/api/portal`). */
+  /** Admin/integration bearer token protecting internal billing management routes (`/api/admin/*`, `/api/orders/:channel/close`, `/api/refunds/*`, `/api/subscriptions/*`, `/api/portal`). */
   API_AUTH_TOKEN: string;
+  /** JSON object mapping user bearer tokens to user IDs for user-facing billing routes (`/api/checkout`, `/api/orders/:channel`, `/api/subscription-status/:subscriptionId`). */
+  API_USER_TOKENS?: string;
   /** Optional Cloudflare D1 binding for durable atomic webhook idempotency deduplication. */
   DB?: D1LikeDatabase;
 
@@ -78,6 +83,92 @@ export interface WorkerEnv {
   WECHAT_PUBLIC_KEY?: string;
   WECHAT_PUBLIC_KEY_ID?: string;
 }
+
+interface CatalogItem {
+  sku: string;
+  subject: string;
+  amount: number;
+  currency: string;
+  paymentType: "one_time" | "subscription";
+  entitlementDays: number;
+}
+
+const PRODUCT_CATALOG: Readonly<Record<string, CatalogItem>> = {
+  credit_pack_cny: {
+    sku: "credit_pack_cny",
+    subject: "Paykeel Demo Credit Pack",
+    amount: 9900,
+    currency: "CNY",
+    paymentType: "one_time",
+    entitlementDays: 0,
+  },
+  pro_monthly_usd: {
+    sku: "pro_monthly_usd",
+    subject: "Paykeel Pro Monthly",
+    amount: 1990,
+    currency: "USD",
+    paymentType: "subscription",
+    entitlementDays: 0,
+  },
+  pass_30d_cny: {
+    sku: "pass_30d_cny",
+    subject: "Paykeel Pro 30-Day Pass",
+    amount: 6800,
+    currency: "CNY",
+    paymentType: "one_time",
+    entitlementDays: 30,
+  },
+};
+
+// Fallback bounded-FIFO limits for local `wrangler dev` smoke testing when no D1
+// database is bound. Production deployments MUST bind `env.DB` (D1 / Postgres / KV+DO)
+// because Worker isolates do not share memory across instances or restarts.
+const LOCAL_FALLBACK_DEDUP_LIMIT = 1000;
+
+function setBoundedMapEntry<K, V>(
+  map: Map<K, V>,
+  key: K,
+  value: V,
+  limit = LOCAL_FALLBACK_DEDUP_LIMIT,
+): void {
+  map.set(key, value);
+  while (map.size > limit) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+}
+
+interface LocalOrder {
+  orderId: string;
+  userId: string;
+  provider: string;
+  sku: string;
+  status: string;
+  amount: number;
+  currency: string;
+  entitlementDays: number;
+  refundedAmount?: number;
+  providerOrderId?: string;
+  subscriptionId?: string;
+  paidAt?: string;
+  updatedAtMs: number;
+}
+
+interface LocalSubscription {
+  subscriptionId: string;
+  provider: string;
+  userId?: string;
+  customerId?: string;
+  status: string;
+  cancelAtPeriodEnd: boolean;
+  currentPeriodEnd?: string;
+  updatedAt: string;
+}
+
+const localOrders = new Map<string, LocalOrder>();
+const localEntitlements = new Map<string, number>();
+const localSubscriptions = new Map<string, LocalSubscription>();
 
 type ProductionChannelName = "stripe" | "creem" | "alipay" | "wechat";
 type ChannelName = ProductionChannelName | "mock";
@@ -286,10 +377,6 @@ function mapPaymentErrorStatus(error: PaymentError): ContentfulStatusCode {
   }
 }
 
-// Fallback bounded-FIFO deduplication set for local `wrangler dev` smoke testing when no D1
-// database is bound. Production deployments MUST bind `env.DB` (D1 / Postgres / KV+DO)
-// because Worker isolates do not share memory across instances or restarts.
-const LOCAL_FALLBACK_DEDUP_LIMIT = 1000;
 const localSeenEvents = new Set<string>();
 
 function claimLocalSeenEvent(key: string): boolean {
@@ -399,15 +486,100 @@ async function recordAtomicWebhookEvent(
       event.type,
       event.orderId ?? null,
       event.refundId ?? null,
-      event.amount ?? null,
+      event.type === "refund.succeeded" && event.amount !== undefined
+        ? -event.amount
+        : (event.amount ?? null),
       event.currency ?? null,
       event.occurredAt,
     );
 
+    const businessStatements: D1LikeStatement[] = [];
+    if (event.type === "payment.succeeded") {
+      if (event.orderId) {
+        businessStatements.push(
+          env.DB.prepare(
+            "UPDATE paykeel_orders SET status = 'succeeded', provider_order_id = COALESCE(?, provider_order_id), settled_event_id = ?, paid_at = ?, updated_at = CURRENT_TIMESTAMP WHERE order_id = ? AND provider = ? AND status = 'pending'",
+          ).bind(
+            event.providerOrderId ?? null,
+            event.eventId,
+            event.occurredAt,
+            event.orderId,
+            event.provider,
+          ),
+        );
+        businessStatements.push(
+          env.DB.prepare(
+            "INSERT INTO paykeel_entitlements (user_id, expires_at, updated_at) SELECT paykeel_orders.user_id, datetime(max(julianday('now'), julianday(COALESCE(paykeel_entitlements.expires_at, 'now'))) + paykeel_orders.entitlement_days), CURRENT_TIMESTAMP FROM paykeel_orders LEFT JOIN paykeel_entitlements ON paykeel_entitlements.user_id = paykeel_orders.user_id WHERE paykeel_orders.order_id = ? AND paykeel_orders.provider = ? AND paykeel_orders.settled_event_id = ? AND paykeel_orders.entitlement_days > 0 AND paykeel_orders.user_id IS NOT NULL ON CONFLICT (user_id) DO UPDATE SET expires_at = excluded.expires_at, updated_at = CURRENT_TIMESTAMP",
+          ).bind(event.orderId, event.provider, event.eventId),
+        );
+      }
+      if (isSubscriptionPaymentEvent(event) && event.subscriptionId) {
+        businessStatements.push(
+          env.DB.prepare(
+            "INSERT INTO paykeel_subscriptions (subscription_id, provider, user_id, customer_id, status, cancel_at_period_end, current_period_end, updated_at) VALUES (?, ?, COALESCE(?, (SELECT user_id FROM paykeel_orders WHERE provider = ? AND (subscription_id = ? OR order_id = ?) LIMIT 1)), ?, 'active', ?, ?, CURRENT_TIMESTAMP) ON CONFLICT (provider, subscription_id) DO UPDATE SET user_id = COALESCE(excluded.user_id, paykeel_subscriptions.user_id), customer_id = COALESCE(excluded.customer_id, paykeel_subscriptions.customer_id), status = 'active', current_period_end = COALESCE(excluded.current_period_end, paykeel_subscriptions.current_period_end), updated_at = CURRENT_TIMESTAMP",
+          ).bind(
+            event.subscriptionId,
+            event.provider,
+            trimString(event.metadata.user_id) ?? null,
+            event.provider,
+            event.subscriptionId,
+            event.orderId ?? null,
+            event.customerId ?? null,
+            event.cancelAtPeriodEnd === true ? 1 : 0,
+            event.currentPeriodEnd ?? null,
+          ),
+        );
+      }
+    } else if (event.orderId && event.type === "payment.failed") {
+      businessStatements.push(
+        env.DB.prepare(
+          "UPDATE paykeel_orders SET status = 'failed', updated_at = CURRENT_TIMESTAMP WHERE order_id = ? AND provider = ? AND status = 'pending'",
+        ).bind(event.orderId, event.provider),
+      );
+    } else if (event.orderId && event.type === "payment.closed") {
+      businessStatements.push(
+        env.DB.prepare(
+          "UPDATE paykeel_orders SET status = 'closed', updated_at = CURRENT_TIMESTAMP WHERE order_id = ? AND provider = ? AND status = 'pending'",
+        ).bind(event.orderId, event.provider),
+      );
+    } else if (event.orderId && event.type === "refund.succeeded") {
+      businessStatements.push(
+        env.DB.prepare(
+          "UPDATE paykeel_orders SET refunded_amount = min(amount, refunded_amount + ?), status = CASE WHEN refunded_amount + ? >= amount THEN 'refunded' ELSE 'partially_refunded' END, updated_at = CURRENT_TIMESTAMP WHERE order_id = ? AND provider = ? AND amount > 0",
+        ).bind(event.amount ?? 0, event.amount ?? 0, event.orderId, event.provider),
+      );
+    } else if (event.subscriptionId && event.type.startsWith("subscription.")) {
+      businessStatements.push(
+        env.DB.prepare(
+          "INSERT INTO paykeel_subscriptions (subscription_id, provider, user_id, customer_id, status, cancel_at_period_end, current_period_end, updated_at) VALUES (?, ?, COALESCE(?, (SELECT user_id FROM paykeel_orders WHERE provider = ? AND (subscription_id = ? OR order_id = ?) LIMIT 1)), ?, ?, ?, ?, CURRENT_TIMESTAMP) ON CONFLICT (provider, subscription_id) DO UPDATE SET user_id = COALESCE(excluded.user_id, paykeel_subscriptions.user_id), customer_id = COALESCE(excluded.customer_id, paykeel_subscriptions.customer_id), status = excluded.status, cancel_at_period_end = excluded.cancel_at_period_end, current_period_end = COALESCE(excluded.current_period_end, paykeel_subscriptions.current_period_end), updated_at = CURRENT_TIMESTAMP",
+        ).bind(
+          event.subscriptionId,
+          event.provider,
+          trimString(event.metadata.user_id) ?? null,
+          event.provider,
+          event.subscriptionId,
+          event.orderId ?? null,
+          event.customerId ?? null,
+          event.type === "subscription.canceled" ? "canceled" : "active",
+          event.cancelAtPeriodEnd === true ? 1 : 0,
+          event.currentPeriodEnd ?? null,
+        ),
+      );
+    } else if (
+      event.type === "dispute.created" ||
+      event.type === "dispute.closed" ||
+      event.type === "fraud.warning"
+    ) {
+      businessStatements.push(
+        env.DB.prepare(
+          "INSERT INTO paykeel_risk_events (provider, event_id, order_id, event_type, occurred_at) VALUES (?, ?, ?, ?, ?)",
+        ).bind(event.provider, event.eventId, event.orderId ?? null, event.type, event.occurredAt),
+      );
+    }
+
     try {
-      // Single SQLite transaction: either BOTH the webhook claim and ledger entry commit,
-      // or the batch rolls back entirely so provider retries can process the event again.
-      await env.DB.batch([eventStatement, ledgerStatement]);
+      // The webhook claim, ledger row, and business state settle in one D1 transaction.
+      await env.DB.batch([eventStatement, ledgerStatement, ...businessStatements]);
       return true;
     } catch (error) {
       if (isDuplicateWebhookEventError(error)) {
@@ -426,33 +598,96 @@ async function recordAtomicWebhookEvent(
   return true;
 }
 
+function applyLocalPaymentSucceeded(event: NormalizedWebhookEvent): void {
+  const nowMs = Date.now();
+  const order = event.orderId ? localOrders.get(event.orderId) : undefined;
+  if (order && order.status === "pending") {
+    order.status = "succeeded";
+    order.providerOrderId = event.providerOrderId ?? order.providerOrderId;
+    order.subscriptionId = event.subscriptionId ?? order.subscriptionId;
+    order.paidAt = event.occurredAt;
+    order.updatedAtMs = nowMs;
+    if (order.entitlementDays > 0) {
+      const current = localEntitlements.get(order.userId);
+      const base = current && current > nowMs ? current : nowMs;
+      setBoundedMapEntry(
+        localEntitlements,
+        order.userId,
+        base + order.entitlementDays * 86_400_000,
+      );
+    }
+  }
+  if (isSubscriptionPaymentEvent(event) && event.subscriptionId) {
+    syncLocalSubscription(event, "active", true);
+  }
+}
+
 const dispatchVerifiedEvent = createWebhookEventDispatcher<WorkerEnv>({
   async "payment.succeeded"(event, env) {
     const applied = await recordAtomicWebhookEvent(event, env);
     if (!applied) return;
     const isSubPayment = isSubscriptionPaymentEvent(event);
+    if (!env.DB) {
+      applyLocalPaymentSucceeded(event);
+    }
     logAppliedEvent(event, {
       billingKind: isSubPayment ? "subscription" : "one_time",
     });
   },
+  async "payment.failed"(event, env) {
+    const applied = await recordAtomicWebhookEvent(event, env);
+    if (!applied) return;
+    if (!env.DB && event.orderId) {
+      const order = localOrders.get(event.orderId);
+      if (order?.status === "pending") {
+        order.status = "failed";
+        order.updatedAtMs = Date.now();
+      }
+    }
+    logAppliedEvent(event);
+  },
+  async "payment.closed"(event, env) {
+    const applied = await recordAtomicWebhookEvent(event, env);
+    if (!applied) return;
+    if (!env.DB && event.orderId) {
+      const order = localOrders.get(event.orderId);
+      if (order?.status === "pending") {
+        order.status = "closed";
+        order.updatedAtMs = Date.now();
+      }
+    }
+    logAppliedEvent(event);
+  },
   async "refund.succeeded"(event, env) {
     const applied = await recordAtomicWebhookEvent(event, env);
     if (!applied) return;
+    if (!env.DB && event.orderId) {
+      const order = localOrders.get(event.orderId);
+      if (order && event.amount !== undefined && order.amount > 0) {
+        const nextRefunded = Math.min(order.amount, (order.refundedAmount ?? 0) + event.amount);
+        order.refundedAmount = nextRefunded;
+        order.status = nextRefunded >= order.amount ? "refunded" : "partially_refunded";
+        order.updatedAtMs = Date.now();
+      }
+    }
     logAppliedEvent(event, { settlementAction: "refund_credited" });
   },
   async "subscription.active"(event, env) {
     const applied = await recordAtomicWebhookEvent(event, env);
     if (!applied) return;
+    if (!env.DB) syncLocalSubscription(event, "active");
     logAppliedEvent(event, { subscriptionLifecycle: "active" });
   },
   async "subscription.updated"(event, env) {
     const applied = await recordAtomicWebhookEvent(event, env);
     if (!applied) return;
+    if (!env.DB) syncLocalSubscription(event, "active");
     logAppliedEvent(event, { subscriptionLifecycle: "updated" });
   },
   async "subscription.canceled"(event, env) {
     const applied = await recordAtomicWebhookEvent(event, env);
     if (!applied) return;
+    if (!env.DB) syncLocalSubscription(event, "canceled");
     logAppliedEvent(event, { subscriptionLifecycle: "canceled" });
   },
   async "dispute.created"(event, env) {
@@ -476,6 +711,43 @@ const dispatchVerifiedEvent = createWebhookEventDispatcher<WorkerEnv>({
     logAppliedEvent(event);
   },
 });
+
+function resolveLocalOrderUserId(event: NormalizedWebhookEvent): string | undefined {
+  const fromMeta = trimString(event.metadata.user_id);
+  if (fromMeta) return fromMeta;
+  for (const candidate of localOrders.values()) {
+    if (
+      candidate.provider === event.provider &&
+      ((event.subscriptionId && candidate.subscriptionId === event.subscriptionId) ||
+        (event.orderId && candidate.orderId === event.orderId))
+    ) {
+      return candidate.userId;
+    }
+  }
+  return undefined;
+}
+
+function syncLocalSubscription(
+  event: NormalizedWebhookEvent,
+  status: "active" | "canceled",
+  preserveCancelAtPeriodEnd = false,
+): void {
+  if (!event.subscriptionId) return;
+  const existing = localSubscriptions.get(event.subscriptionId);
+  const resolvedUserId = resolveLocalOrderUserId(event) ?? existing?.userId;
+  setBoundedMapEntry(localSubscriptions, event.subscriptionId, {
+    subscriptionId: event.subscriptionId,
+    provider: event.provider,
+    customerId: event.customerId ?? existing?.customerId,
+    status,
+    cancelAtPeriodEnd: preserveCancelAtPeriodEnd
+      ? (existing?.cancelAtPeriodEnd ?? event.cancelAtPeriodEnd ?? false)
+      : (event.cancelAtPeriodEnd ?? false),
+    currentPeriodEnd: event.currentPeriodEnd ?? existing?.currentPeriodEnd,
+    updatedAt: event.occurredAt,
+    userId: resolvedUserId,
+  });
+}
 
 async function applyVerifiedPaymentEvent(
   event: NormalizedWebhookEvent,
@@ -508,7 +780,7 @@ app.get("/demo", (c) => {
   const mockEnabled = c.env.PAYKEEL_MOCK === "true";
 
   const proMonthlyPrice = formatMoney({ amount: 1990, currency: "USD" });
-  const cnyPackPrice = formatMoney({ amount: 9900, currency: "CNY" });
+  const cnyPackPrice = formatMoney({ amount: 6800, currency: "CNY" });
 
   const channelRows =
     channels.length > 0
@@ -534,9 +806,9 @@ app.get("/demo", (c) => {
             <div class="plan-title">One-Time Credit Pack</div>
             <div class="price">${escapeHtml(cnyPackPrice)}</div>
             <input type="hidden" name="paymentType" value="one_time">
-            <input type="hidden" name="amount" value="9900">
+            <input type="hidden" name="amount" value="6800">
             <input type="hidden" name="currency" value="CNY">
-            <input type="hidden" name="subject" value="Paykeel Demo Credit Pack">
+            <input type="hidden" name="subject" value="Paykeel Pro 30-Day Pass">
             <button type="submit">Start Mock Checkout</button>
           </form>
           <form method="POST" action="/demo/checkout" class="plan">
@@ -617,21 +889,14 @@ app.post("/demo/checkout", async (c) => {
   const raw = await c.req.text();
   const params = new URLSearchParams(raw);
   const paymentType = params.get("paymentType") === "subscription" ? "subscription" : "one_time";
-  const amountRaw = Number.parseInt(params.get("amount") ?? "1990", 10);
-  const amount = Number.isSafeInteger(amountRaw) && amountRaw > 0 ? amountRaw : 1990;
-  const currency = trimString(params.get("currency")) ?? "USD";
-  const subject = trimString(params.get("subject")) ?? "Paykeel Demo Order";
+  const sku = paymentType === "subscription" ? "pro_monthly_usd" : "pass_30d_cny";
   const orderId = `demo_${globalThis.crypto.randomUUID().slice(0, 8)}`;
-  const origin = stripTrailingSlashes(trimString(c.env.PUBLIC_ORIGIN) ?? new URL(c.req.url).origin);
-
-  const session = await devMockProvider.createCheckout({
-    orderId,
-    money: { amount, currency },
-    subject,
-    paymentType,
-    ...(paymentType === "subscription" ? { interval: "month" as const } : {}),
-    successUrl: `${origin}/billing/return?order=${encodeURIComponent(orderId)}`,
-    cancelUrl: `${origin}/billing/cancel?order=${encodeURIComponent(orderId)}`,
+  const session = await createCheckoutForUser({
+    env: c.env,
+    userId: "demo-user",
+    requestUrl: c.req.url,
+    clientIp: c.req.header("cf-connecting-ip"),
+    input: { channel: "mock", orderId, sku },
   });
 
   return new Response(null, {
@@ -760,6 +1025,7 @@ const CheckoutBodySchema = v.pipe(
   v.object({
     channel: ChannelSchema,
     orderId: v.pipe(v.string(), v.trim(), v.minLength(1)),
+    sku: v.optional(v.pipe(v.string(), v.trim(), v.minLength(1))),
     amount: v.optional(v.number()),
     currency: v.optional(v.string()),
     subject: v.optional(v.string()),
@@ -822,6 +1088,12 @@ const PortalBodySchema = v.object({
   returnUrl: v.optional(v.string()),
 });
 
+const ReconcileBodySchema = v.object({
+  staleMinutes: v.optional(v.pipe(v.number(), v.integer(), v.minValue(0))),
+  closeAfterMinutes: v.optional(v.pipe(v.number(), v.integer(), v.minValue(0))),
+  limit: v.optional(v.pipe(v.number(), v.integer(), v.minValue(1), v.maxValue(100))),
+});
+
 async function readJsonBody<TOutput>(
   req: { text(): Promise<string> },
   schema: v.GenericSchema<unknown, TOutput>,
@@ -857,6 +1129,328 @@ async function readJsonBody<TOutput>(
     });
   }
   return result.output;
+}
+
+function extractBearerToken(authorization: string | undefined): string | undefined {
+  if (!authorization?.startsWith("Bearer ")) return undefined;
+  const token = authorization.slice("Bearer ".length).trim();
+  return token.length > 0 ? token : undefined;
+}
+
+function parseUserTokens(env: WorkerEnv): Record<string, string> {
+  const raw = trimString(env.API_USER_TOKENS);
+  if (!raw) return {};
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new PaymentError({
+      code: "validation",
+      provider: "worker",
+      message: "API_USER_TOKENS must contain a JSON token-to-user mapping.",
+    });
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new PaymentError({
+      code: "validation",
+      provider: "worker",
+      message: "API_USER_TOKENS must contain a JSON token-to-user mapping.",
+    });
+  }
+  const result: Record<string, string> = {};
+  for (const [token, userId] of Object.entries(parsed)) {
+    const trimmedToken = token.trim();
+    const trimmedUserId = typeof userId === "string" ? userId.trim() : "";
+    if (trimmedToken && trimmedUserId) {
+      result[trimmedToken] = trimmedUserId;
+    }
+  }
+  return result;
+}
+
+async function matchUserToken(provided: string, env: WorkerEnv): Promise<string | undefined> {
+  const userTokens = parseUserTokens(env);
+  let matchedUserId: string | undefined;
+  for (const [token, userId] of Object.entries(userTokens)) {
+    if (await constantTimeTokenEqual(token, provided)) {
+      matchedUserId = userId;
+    }
+  }
+  return matchedUserId;
+}
+
+async function resolveUserId(request: Request, env: WorkerEnv): Promise<string> {
+  const bearer = extractBearerToken(request.headers.get("authorization") ?? undefined);
+  if (!bearer) {
+    throw new PaymentError({
+      code: "unauthorized",
+      provider: "worker",
+      message: "Missing Bearer authorization token.",
+    });
+  }
+  const adminToken = trimString(env.API_AUTH_TOKEN);
+  if (adminToken && (await constantTimeTokenEqual(adminToken, bearer))) {
+    const headerUserId = trimString(request.headers.get("x-paykeel-user-id"));
+    if (headerUserId) return headerUserId;
+    if (env.PAYKEEL_MOCK === "true") return "demo-user";
+    throw new PaymentError({
+      code: "unauthorized",
+      provider: "worker",
+      message: "x-paykeel-user-id header is required when authenticating with API_AUTH_TOKEN.",
+    });
+  }
+  const matchedUserId = await matchUserToken(bearer, env);
+  if (matchedUserId) {
+    return matchedUserId;
+  }
+  throw new PaymentError({
+    code: "unauthorized",
+    provider: "worker",
+    message: "A valid bearer token is required for this billing resource.",
+  });
+}
+
+async function readOrder(env: WorkerEnv, orderId: string): Promise<LocalOrder | null> {
+  if (env.DB) {
+    const row = await env.DB.prepare(
+      `SELECT order_id AS orderId, user_id AS userId, provider, sku, status, amount, currency,
+                entitlement_days AS entitlementDays, provider_order_id AS providerOrderId, subscription_id AS subscriptionId, paid_at AS paidAt
+         FROM paykeel_orders WHERE order_id = ?`,
+    )
+      .bind(orderId)
+      .first?.<Omit<LocalOrder, "updatedAtMs">>();
+    if (!row) return null;
+    const entitlementDays = Number(row.entitlementDays);
+    return { ...row, entitlementDays, updatedAtMs: Date.now() };
+  }
+  return localOrders.get(orderId) ?? null;
+}
+
+async function persistOrder(env: WorkerEnv, order: LocalOrder): Promise<void> {
+  if (env.DB) {
+    await env.DB.prepare(
+      `INSERT INTO paykeel_orders
+          (order_id, provider, user_id, sku, entitlement_days, provider_order_id, subscription_id, status, amount, currency, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)`,
+    )
+      .bind(
+        order.orderId,
+        order.provider,
+        order.userId,
+        order.sku,
+        order.entitlementDays,
+        order.providerOrderId ?? null,
+        order.subscriptionId ?? null,
+        order.status,
+        order.amount,
+        order.currency,
+      )
+      .run();
+    return;
+  }
+  setBoundedMapEntry(localOrders, order.orderId, order);
+}
+
+async function updateOrderSession(env: WorkerEnv, order: LocalOrder): Promise<void> {
+  if (env.DB) {
+    await env.DB.prepare(
+      "UPDATE paykeel_orders SET provider_order_id = ?, subscription_id = ?, updated_at = CURRENT_TIMESTAMP WHERE order_id = ? AND user_id = ?",
+    )
+      .bind(
+        order.providerOrderId ?? null,
+        order.subscriptionId ?? null,
+        order.orderId,
+        order.userId,
+      )
+      .run();
+    return;
+  }
+  order.updatedAtMs = Date.now();
+  setBoundedMapEntry(localOrders, order.orderId, order);
+}
+
+async function setOrderStatus(env: WorkerEnv, orderId: string, status: string): Promise<void> {
+  if (env.DB) {
+    await env.DB.prepare(
+      "UPDATE paykeel_orders SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE order_id = ? AND status = 'pending'",
+    )
+      .bind(status, orderId)
+      .run();
+    return;
+  }
+  const order = localOrders.get(orderId);
+  if (order?.status === "pending") {
+    order.status = status;
+    order.updatedAtMs = Date.now();
+  }
+}
+
+async function readEntitlementExpiry(env: WorkerEnv, userId: string): Promise<string | undefined> {
+  if (!env.DB) return undefined;
+  const row = await env.DB.prepare(
+    "SELECT expires_at AS expiresAt FROM paykeel_entitlements WHERE user_id = ?",
+  )
+    .bind(userId)
+    .first?.<{ expiresAt: string }>();
+  return row?.expiresAt;
+}
+
+interface PendingOrderCandidate {
+  orderId: string;
+  userId: string | null;
+  provider: string;
+  providerOrderId?: string | null;
+  subscriptionId?: string | null;
+  updatedAt?: string | null;
+  updatedAtMs?: number;
+}
+
+function parseSqliteOrIsoTimestampMs(value: unknown): number | undefined {
+  if (typeof value !== "string" || !value.trim()) return undefined;
+  const trimmed = value.trim();
+  const normalized = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(trimmed)
+    ? `${trimmed.replace(" ", "T")}Z`
+    : trimmed;
+  const ms = Date.parse(normalized);
+  return Number.isFinite(ms) ? ms : undefined;
+}
+
+async function listStalePendingOrders(
+  env: WorkerEnv,
+  staleMinutes: number,
+  limit: number,
+  nowMs: number,
+): Promise<PendingOrderCandidate[]> {
+  if (env.DB) {
+    const stmt = env.DB.prepare(
+      `SELECT order_id AS orderId, user_id AS userId, provider, provider_order_id AS providerOrderId,
+              subscription_id AS subscriptionId, updated_at AS updatedAt
+       FROM paykeel_orders
+       WHERE status = 'pending' AND updated_at <= datetime('now', ?)
+       ORDER BY updated_at ASC
+       LIMIT ?`,
+    ).bind(`-${staleMinutes} minutes`, limit);
+    const result = await stmt.all?.<PendingOrderCandidate>();
+    return result?.results ?? [];
+  }
+  const cutoffMs = nowMs - staleMinutes * 60_000;
+  return [...localOrders.values()]
+    .filter((order) => order.status === "pending" && order.updatedAtMs <= cutoffMs)
+    .sort((a, b) => a.updatedAtMs - b.updatedAtMs)
+    .slice(0, limit)
+    .map((order) => ({
+      orderId: order.orderId,
+      userId: order.userId,
+      provider: order.provider,
+      providerOrderId: order.providerOrderId,
+      subscriptionId: order.subscriptionId,
+      updatedAtMs: order.updatedAtMs,
+    }));
+}
+
+async function reconcilePendingOrders(
+  env: WorkerEnv,
+  options?: {
+    staleMinutes?: number;
+    closeAfterMinutes?: number;
+    limit?: number;
+    nowMs?: number;
+  },
+): Promise<{
+  scanned: number;
+  settled: number;
+  closed: number;
+  failed: number;
+  errors: number;
+}> {
+  const staleMinutes = Math.max(0, Math.floor(options?.staleMinutes ?? 15));
+  const closeAfterMinutes = Math.max(0, Math.floor(options?.closeAfterMinutes ?? 60));
+  const limit = Math.max(1, Math.floor(options?.limit ?? 20));
+  const nowMs = options?.nowMs ?? Date.now();
+
+  const candidates = await listStalePendingOrders(env, staleMinutes, limit, nowMs);
+  let scanned = 0;
+  let settled = 0;
+  let closed = 0;
+  let failed = 0;
+  let errors = 0;
+
+  for (const candidate of candidates) {
+    scanned += 1;
+    try {
+      if (!isChannelName(candidate.provider)) {
+        throw new PaymentError({
+          code: "validation",
+          provider: candidate.provider,
+          message: `Unsupported payment channel "${candidate.provider}".`,
+        });
+      }
+      const provider = resolveChannelProvider(candidate.provider, env);
+      const upstream = await provider.getOrder({
+        orderId: candidate.orderId,
+        providerOrderId: trimString(candidate.providerOrderId),
+      });
+
+      if (upstream.status === "succeeded") {
+        const syntheticEvent: NormalizedWebhookEvent = {
+          eventId: `reconcile:succeeded:${candidate.orderId}`,
+          provider: candidate.provider,
+          type: "payment.succeeded",
+          occurredAt: upstream.paidAt ?? new Date(nowMs).toISOString(),
+          orderId: candidate.orderId,
+          providerOrderId: upstream.providerOrderId,
+          subscriptionId: upstream.subscriptionId ?? trimString(candidate.subscriptionId),
+          customerId: upstream.customerId,
+          amount: upstream.money.amount,
+          currency: upstream.money.currency,
+          metadata: {
+            ...upstream.metadata,
+            ...(trimString(candidate.userId) ? { user_id: trimString(candidate.userId)! } : {}),
+          },
+          raw: upstream.raw,
+        };
+        const applied = await recordAtomicWebhookEvent(syntheticEvent, env);
+        if (applied) {
+          if (!env.DB) {
+            applyLocalPaymentSucceeded(syntheticEvent);
+          }
+          settled += 1;
+        }
+      } else if (upstream.status === "failed") {
+        await setOrderStatus(env, candidate.orderId, "failed");
+        failed += 1;
+      } else if (upstream.status === "closed") {
+        await setOrderStatus(env, candidate.orderId, "closed");
+        closed += 1;
+      } else if (upstream.status === "pending" && provider.capabilities.closeOrder) {
+        const updatedAtMs =
+          candidate.updatedAtMs ?? parseSqliteOrIsoTimestampMs(candidate.updatedAt);
+        if (updatedAtMs !== undefined && nowMs - updatedAtMs >= closeAfterMinutes * 60_000) {
+          const closeResult = await provider.closeOrder({
+            orderId: candidate.orderId,
+            providerOrderId: upstream.providerOrderId ?? trimString(candidate.providerOrderId),
+          });
+          if (closeResult.closed) {
+            await setOrderStatus(env, candidate.orderId, "closed");
+            closed += 1;
+          }
+        }
+      }
+    } catch (error) {
+      errors += 1;
+      console.error(
+        JSON.stringify({
+          level: "error",
+          action: "reconcile_pending_order",
+          orderId: candidate.orderId,
+          provider: candidate.provider,
+          message: error instanceof Error ? error.message : String(error),
+        }),
+      );
+    }
+  }
+
+  return { scanned, settled, closed, failed, errors };
 }
 
 // 1. Unified Webhook routes: POST /api/webhooks/pay/:channel
@@ -927,72 +1521,158 @@ app.post("/api/webhooks/pay/:channel", async (c) => {
   return webhookRouter(c);
 });
 
-// 2. Bearer token authentication middleware for internal billing management APIs.
-async function requireBearerAuth(
-  c: {
-    env: WorkerEnv;
-    req: { header: (name: string) => string | undefined };
-    json: (body: unknown, status?: ContentfulStatusCode) => Response;
-  },
+interface AuthContext {
+  env: WorkerEnv;
+  req: { header: (name: string) => string | undefined };
+  json: (body: unknown, status?: ContentfulStatusCode) => Response;
+}
+
+// 2. Bearer token authentication middlewares:
+//    - `requireAdminAuth`: accepts ONLY `API_AUTH_TOKEN`.
+//    - `requireUserOrAdminAuth`: accepts `API_AUTH_TOKEN` or a user token in `API_USER_TOKENS`.
+async function requireAdminAuth(
+  c: AuthContext,
   next: () => Promise<void>,
 ): Promise<Response | undefined> {
-  const expected = c.env.API_AUTH_TOKEN?.trim();
+  const expected = trimString(c.env.API_AUTH_TOKEN);
   if (!expected) {
     return c.json({ code: "misconfigured", message: "API_AUTH_TOKEN is not configured." }, 500);
   }
-  const header = c.req.header("authorization");
-  if (!header?.startsWith("Bearer ")) {
+  const provided = extractBearerToken(c.req.header("authorization"));
+  if (!provided) {
     return c.json({ code: "unauthorized", message: "Missing Bearer authorization token." }, 401);
   }
-  const provided = header.slice("Bearer ".length).trim();
-  if (!provided || !(await constantTimeTokenEqual(expected, provided))) {
+  if (!(await constantTimeTokenEqual(expected, provided))) {
     return c.json({ code: "unauthorized", message: "Invalid Bearer authorization token." }, 401);
   }
   await next();
   return undefined;
 }
 
-app.use("/api/checkout", requireBearerAuth);
-app.use("/api/orders/*", requireBearerAuth);
-app.use("/api/refunds", requireBearerAuth);
-app.use("/api/refunds/*", requireBearerAuth);
-app.use("/api/subscriptions/*", requireBearerAuth);
-app.use("/api/portal", requireBearerAuth);
+async function requireUserOrAdminAuth(
+  c: AuthContext,
+  next: () => Promise<void>,
+): Promise<Response | undefined> {
+  const expected = trimString(c.env.API_AUTH_TOKEN);
+  if (!expected) {
+    return c.json({ code: "misconfigured", message: "API_AUTH_TOKEN is not configured." }, 500);
+  }
+  const provided = extractBearerToken(c.req.header("authorization"));
+  if (!provided) {
+    return c.json({ code: "unauthorized", message: "Missing Bearer authorization token." }, 401);
+  }
+  const isAdmin = await constantTimeTokenEqual(expected, provided);
+  const matchedUser = isAdmin ? undefined : await matchUserToken(provided, c.env);
+  if (!isAdmin && !matchedUser) {
+    return c.json({ code: "unauthorized", message: "Invalid Bearer authorization token." }, 401);
+  }
+  await next();
+  return undefined;
+}
+
+app.use("/api/admin/*", requireAdminAuth);
+app.use("/api/orders/:channel/close", requireAdminAuth);
+app.use("/api/refunds", requireAdminAuth);
+app.use("/api/refunds/*", requireAdminAuth);
+app.use("/api/subscriptions/*", requireAdminAuth);
+app.use("/api/portal", requireAdminAuth);
+
+app.use("/api/checkout", requireUserOrAdminAuth);
+app.use("/api/orders/:channel", requireUserOrAdminAuth);
+app.use("/api/subscription-status/:subscriptionId", requireUserOrAdminAuth);
+
+async function createCheckoutForUser(params: {
+  env: WorkerEnv;
+  userId: string;
+  requestUrl: string;
+  clientIp?: string;
+  input: v.InferOutput<typeof CheckoutBodySchema>;
+}): Promise<CheckoutSession> {
+  const { env, userId, requestUrl, clientIp, input } = params;
+  const orderId = input.orderId;
+  const catalogItem = input.sku ? PRODUCT_CATALOG[input.sku] : undefined;
+  if (input.sku && !catalogItem) {
+    throw new PaymentError({
+      code: "validation",
+      provider: input.channel,
+      message: `Unknown product sku ${input.sku}.`,
+    });
+  }
+  if (!catalogItem && env.PAYKEEL_MOCK !== "true") {
+    throw new PaymentError({
+      code: "validation",
+      provider: input.channel,
+      message: "A server-catalog sku is required for real payment channels.",
+    });
+  }
+
+  const provider = resolveChannelProvider(input.channel, env);
+  const publicOrigin =
+    input.channel === "mock"
+      ? stripTrailingSlashes(trimString(env.PUBLIC_ORIGIN) ?? new URL(requestUrl).origin)
+      : stripTrailingSlashes(requireEnv(env.PUBLIC_ORIGIN, "PUBLIC_ORIGIN", input.channel));
+  const amount = catalogItem?.amount ?? input.amount;
+  const currency = catalogItem?.currency ?? input.currency;
+  const money = amount !== undefined && currency !== undefined ? { amount, currency } : undefined;
+  const order: LocalOrder = {
+    orderId,
+    userId,
+    provider: input.channel,
+    sku: catalogItem?.sku ?? "local_mock_order",
+    status: "pending",
+    amount: amount ?? 0,
+    currency: currency ?? "USD",
+    entitlementDays: catalogItem?.entitlementDays ?? 0,
+    updatedAtMs: Date.now(),
+  };
+  await persistOrder(env, order);
+
+  let session: CheckoutSession;
+  try {
+    session = await provider.createCheckout({
+      orderId,
+      money,
+      subject: catalogItem?.subject ?? input.subject,
+      productId: input.productId,
+      quantity: input.quantity,
+      paymentType: catalogItem?.paymentType ?? input.paymentType,
+      interval: input.interval,
+      mode: input.mode,
+      customerId: input.customerId,
+      customerEmail: input.customerEmail,
+      notifyUrl: input.notifyUrl,
+      payerOpenId: input.payerOpenId,
+      clientIp: input.clientIp ?? clientIp,
+      metadata: { ...input.metadata, user_id: userId, sku: order.sku },
+      successUrl: `${publicOrigin}/billing/return?order=${encodeURIComponent(orderId)}`,
+      cancelUrl: `${publicOrigin}/billing/cancel?order=${encodeURIComponent(orderId)}`,
+    });
+  } catch (error) {
+    if (!isPaymentError(error) || error.isWriteUnknown !== true) {
+      await setOrderStatus(env, orderId, "failed");
+    }
+    throw error;
+  }
+
+  order.providerOrderId = session.providerOrderId;
+  if (input.channel === "mock") {
+    order.subscriptionId = (await provider.getOrder({ orderId })).subscriptionId;
+  }
+  await updateOrderSession(env, order);
+  return session;
+}
 
 // 3. Create checkout session: POST /api/checkout
 app.post("/api/checkout", async (c) => {
   const body = await readJsonBody(c.req, CheckoutBodySchema);
-  const orderId = body.orderId;
-
-  const provider = resolveChannelProvider(body.channel, c.env);
-  const publicOrigin =
-    body.channel === "mock"
-      ? stripTrailingSlashes(trimString(c.env.PUBLIC_ORIGIN) ?? new URL(c.req.url).origin)
-      : stripTrailingSlashes(requireEnv(c.env.PUBLIC_ORIGIN, "PUBLIC_ORIGIN", body.channel));
-  const money =
-    body.amount !== undefined && body.currency !== undefined
-      ? { amount: body.amount, currency: body.currency }
-      : undefined;
-
-  const session = await provider.createCheckout({
-    orderId,
-    money,
-    subject: body.subject,
-    productId: body.productId,
-    quantity: body.quantity,
-    paymentType: body.paymentType,
-    interval: body.interval,
-    mode: body.mode,
-    customerId: body.customerId,
-    customerEmail: body.customerEmail,
-    notifyUrl: body.notifyUrl,
-    payerOpenId: body.payerOpenId,
-    clientIp: body.clientIp ?? c.req.header("cf-connecting-ip"),
-    metadata: body.metadata,
-    successUrl: `${publicOrigin}/billing/return?order=${encodeURIComponent(orderId)}`,
-    cancelUrl: `${publicOrigin}/billing/cancel?order=${encodeURIComponent(orderId)}`,
+  const userId = await resolveUserId(c.req.raw, c.env);
+  const session = await createCheckoutForUser({
+    env: c.env,
+    userId,
+    requestUrl: c.req.url,
+    clientIp: c.req.header("cf-connecting-ip"),
+    input: body,
   });
-
   return c.json(session, 201);
 });
 
@@ -1002,12 +1682,62 @@ app.get("/api/orders/:channel", async (c) => {
   if (!isChannelName(channel)) {
     return c.json({ code: "validation", message: "Unsupported payment channel." }, 400);
   }
+  const orderId = c.req.query("orderId");
+  if (!orderId) return c.json({ code: "validation", message: "orderId is required." }, 400);
+  const userId = await resolveUserId(c.req.raw, c.env);
+  const order = await readOrder(c.env, orderId);
+  if (!order || order.provider !== channel || order.userId !== userId) {
+    return c.json({ code: "not_found", message: "Order not found." }, 404);
+  }
+  const entitlementExpiresAt = c.env.DB
+    ? await readEntitlementExpiry(c.env, userId)
+    : localEntitlements.has(userId)
+      ? new Date(localEntitlements.get(userId)!).toISOString()
+      : undefined;
+  return c.json({ ...order, entitlementExpiresAt });
+});
+
+app.get("/api/subscription-status/:subscriptionId", async (c) => {
+  const userId = await resolveUserId(c.req.raw, c.env);
+  const subscriptionId = c.req.param("subscriptionId");
+  if (c.env.DB) {
+    const statement = c.env.DB.prepare(
+      "SELECT subscription_id AS subscriptionId, provider, customer_id AS customerId, user_id AS userId, status, cancel_at_period_end AS cancelAtPeriodEnd, current_period_end AS currentPeriodEnd FROM paykeel_subscriptions WHERE subscription_id = ? AND user_id = ?",
+    ).bind(subscriptionId, userId);
+    const subscription = await statement.first?.<Record<string, unknown>>();
+    if (!subscription) {
+      return c.json({ code: "not_found", message: "Subscription not found." }, 404);
+    }
+    return c.json({
+      ...subscription,
+      cancelAtPeriodEnd: Boolean(subscription.cancelAtPeriodEnd),
+    });
+  }
+  const subscription = localSubscriptions.get(subscriptionId);
+  if (!subscription || subscription.userId !== userId) {
+    return c.json({ code: "not_found", message: "Subscription not found." }, 404);
+  }
+  return c.json(subscription);
+});
+
+// 4b. Admin upstream order lookup & reconciliation routes
+app.get("/api/admin/orders/:channel", async (c) => {
+  const channel = c.req.param("channel");
+  if (!isChannelName(channel)) {
+    return c.json({ code: "validation", message: "Unsupported payment channel." }, 400);
+  }
   const provider = resolveChannelProvider(channel, c.env);
   const order = await provider.getOrder({
-    orderId: c.req.query("orderId") || undefined,
-    providerOrderId: c.req.query("providerOrderId") || undefined,
+    orderId: trimString(c.req.query("orderId")),
+    providerOrderId: trimString(c.req.query("providerOrderId")),
   });
   return c.json(order);
+});
+
+app.post("/api/admin/reconcile", async (c) => {
+  const body = await readJsonBody(c.req, ReconcileBodySchema, true);
+  const summary = await reconcilePendingOrders(c.env, body);
+  return c.json(summary);
 });
 
 // 5. Close unpaid order: POST /api/orders/:channel/close
@@ -1022,6 +1752,7 @@ app.post("/api/orders/:channel/close", async (c) => {
     orderId: body.orderId,
     providerOrderId: body.providerOrderId,
   });
+  if (result.closed && body.orderId) await setOrderStatus(c.env, body.orderId, "closed");
   return c.json(result);
 });
 
@@ -1153,4 +1884,15 @@ app.onError((error, c) => {
   return c.json({ code: "internal_error", message: "Internal server error." }, 500);
 });
 
-export default app;
+export { app, reconcilePendingOrders };
+
+export default {
+  fetch: app.fetch,
+  scheduled: async (
+    _controller: unknown,
+    env: WorkerEnv,
+    ctx: { waitUntil(promise: Promise<unknown>): void },
+  ): Promise<void> => {
+    ctx.waitUntil(reconcilePendingOrders(env));
+  },
+};

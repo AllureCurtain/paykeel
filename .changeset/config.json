@@ -19,5 +19,5 @@
   "access": "public",
   "baseBranch": "main",
   "updateInternalDependencies": "patch",
-  "ignore": ["@paykeel/example-cloudflare-worker"]
+  "ignore": ["@paykeel/example-cloudflare-worker", "@paykeel/example-nextjs-app-router"]
 }

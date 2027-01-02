@@ -26,14 +26,21 @@ CREATE INDEX IF NOT EXISTS idx_orders_pending_created_at
   ON orders (created_at)
   WHERE status = 'pending';
 
+CREATE INDEX IF NOT EXISTS idx_orders_user_created
+  ON orders (user_id, created_at DESC);
+
 CREATE TABLE IF NOT EXISTS webhook_events (
   provider     TEXT NOT NULL,
   event_id     TEXT NOT NULL,
   event_type   TEXT NOT NULL,
-  order_id     TEXT REFERENCES orders (order_id),
+  order_id     TEXT,
   processed_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   PRIMARY KEY (provider, event_id)
 );
+
+CREATE INDEX IF NOT EXISTS idx_webhook_events_order_id
+  ON webhook_events (order_id)
+  WHERE order_id IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS ledger_entries (
   entry_id   TEXT PRIMARY KEY,
@@ -46,6 +53,20 @@ CREATE TABLE IF NOT EXISTS ledger_entries (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   UNIQUE (order_id, reason, event_id)
 );
+
+CREATE TABLE IF NOT EXISTS risk_events (
+  provider    TEXT NOT NULL,
+  event_id    TEXT NOT NULL,
+  order_id    TEXT,
+  event_type  TEXT NOT NULL,
+  occurred_at TIMESTAMPTZ NOT NULL,
+  created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (provider, event_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_risk_events_order_id
+  ON risk_events (order_id)
+  WHERE order_id IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS subscriptions (
   provider             TEXT NOT NULL,
@@ -61,6 +82,12 @@ CREATE TABLE IF NOT EXISTS subscriptions (
   created_at           TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at           TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   PRIMARY KEY (provider, subscription_id)
+);
+
+CREATE TABLE IF NOT EXISTS entitlements (
+  user_id     TEXT PRIMARY KEY,
+  expires_at  TIMESTAMPTZ NOT NULL,
+  updated_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
 CREATE INDEX IF NOT EXISTS idx_subscriptions_user_id

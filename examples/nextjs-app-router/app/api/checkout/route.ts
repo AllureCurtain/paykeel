@@ -1,7 +1,10 @@
 import { type CheckoutMode, isPaymentError } from "paykeel";
+import { getDb } from "../../../lib/database";
 import { getPaymentRouter, PRODUCT_CATALOG } from "../../../lib/paykeel";
+import { getRequestUserId } from "../../../lib/session";
 
 export const dynamic = "force-dynamic";
+export const runtime = "nodejs";
 
 interface CheckoutRequestBody {
   sku?: string;
@@ -11,9 +14,16 @@ interface CheckoutRequestBody {
 }
 
 export async function POST(request: Request): Promise<Response> {
+  const userId = await getRequestUserId(request);
+  if (!userId) return Response.json({ error: "Authentication required." }, { status: 401 });
+
   let body: CheckoutRequestBody;
   try {
-    body = (await request.json()) as CheckoutRequestBody;
+    const parsed: unknown = await request.json();
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return Response.json({ error: "Request body must be a JSON object." }, { status: 400 });
+    }
+    body = parsed as CheckoutRequestBody;
   } catch {
     return Response.json({ error: "Invalid JSON body." }, { status: 400 });
   }
@@ -47,10 +57,12 @@ export async function POST(request: Request): Promise<Response> {
   }
   const appUrl = rawAppUrl.slice(0, urlEnd);
   const orderId = `ord_${crypto.randomUUID().replaceAll("-", "")}`;
+  const db = getDb();
 
-  // TODO: Persist the pending order in PostgreSQL BEFORE calling router.createCheckout():
-  // INSERT INTO orders (order_id, provider, sku, amount, currency, status)
-  // VALUES ($1, $2, $3, $4, $5, 'pending');
+  await db.unsafe(
+    "INSERT INTO orders (order_id, user_id, provider, sku, amount, currency, status) VALUES ($1, $2, $3, $4, $5, $6, 'pending')",
+    [orderId, userId, channel, product.sku, product.money.amount, product.money.currency],
+  );
 
   try {
     const productId =
@@ -69,12 +81,18 @@ export async function POST(request: Request): Promise<Response> {
       productId,
       customerEmail: body.customerEmail,
       successUrl: `${appUrl}/checkout/return?orderId=${encodeURIComponent(orderId)}`,
-      cancelUrl: `${appUrl}/pricing?canceled=1`,
+      cancelUrl: `${appUrl}/?canceled=1&orderId=${encodeURIComponent(orderId)}`,
       metadata: {
         sku: product.sku,
         order_id: orderId,
+        user_id: userId,
       },
     });
+
+    await db.unsafe(
+      "UPDATE orders SET provider_order_id = $1, updated_at = NOW() WHERE order_id = $2 AND user_id = $3",
+      [session.providerOrderId ?? null, orderId, userId],
+    );
 
     return Response.json({
       orderId: session.orderId,
@@ -86,6 +104,12 @@ export async function POST(request: Request): Promise<Response> {
       expiresAt: session.expiresAt,
     });
   } catch (error) {
+    if (!isPaymentError(error) || error.isWriteUnknown !== true) {
+      await db.unsafe(
+        "UPDATE orders SET status = 'failed', updated_at = NOW() WHERE order_id = $1 AND user_id = $2 AND status = 'pending'",
+        [orderId, userId],
+      );
+    }
     if (isPaymentError(error)) {
       const status =
         error.code === "validation" || error.code === "unsupported"
