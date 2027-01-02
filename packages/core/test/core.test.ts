@@ -939,11 +939,17 @@ describe("@paykeel/core — currency exponents, requestId tracking, safe seriali
     ).toBeUndefined();
   });
 
-  it("enforces redirect:'error' by default, validates transport options, and streams with maxResponseBytes", async () => {
+  it("rejects redirects safely via manual fetch mode by default, validates transport options, and streams with maxResponseBytes", async () => {
     expect(DEFAULT_MAX_RESPONSE_BYTES).toBe(4 * 1024 * 1024);
 
     const seenInits: Array<RequestInit | undefined> = [];
     const fetchSpy = async (_input: string | URL | Request, init?: RequestInit) => {
+      // Simulate default Cloudflare workerd rejecting redirect:'error' without fetch_redirect_error flag
+      if (init?.redirect === "error") {
+        throw new TypeError(
+          'Invalid redirect value. Use "follow" or "manual". To use "error", enable the fetch_redirect_error compatibility flag.',
+        );
+      }
       seenInits.push(init);
       return new Response("ok", { status: 200 });
     };
@@ -960,8 +966,50 @@ describe("@paykeel/core — currency exponents, requestId tracking, safe seriali
       fetch: fetchSpy,
     });
     expect(seenInits).toHaveLength(2);
-    expect(seenInits[0]?.redirect).toBe("error");
-    expect(seenInits[1]?.redirect).toBe("error");
+    expect(seenInits[0]?.redirect).toBe("manual");
+    expect(seenInits[1]?.redirect).toBe("manual");
+
+    // Default redirect:'error' policy MUST reject 301/302/307/308 responses without following them
+    let redirectBodyCanceled = false;
+    await expect(
+      edgeFetchRaw({
+        url: "https://api.provider.test/v1/x",
+        method: "POST",
+        operation: "write",
+        provider: "stripe",
+        fetch: async (_input, init) => {
+          expect(init?.redirect).toBe("manual");
+          return new Response(
+            new ReadableStream<Uint8Array>({
+              cancel() {
+                redirectBodyCanceled = true;
+              },
+            }),
+            { status: 302, headers: { location: "https://evil.example/steal" } },
+          );
+        },
+      }),
+    ).rejects.toMatchObject({
+      code: "network_error",
+      provider: "stripe",
+      isWriteUnknown: true,
+    });
+    expect(redirectBodyCanceled).toBe(true);
+
+    await expect(
+      edgeFetch({
+        url: "https://api.provider.test/v1/x",
+        method: "GET",
+        operation: "read",
+        provider: "stripe",
+        fetch: async () =>
+          new Response(null, { status: 307, headers: { location: "https://evil.example/steal" } }),
+      }),
+    ).rejects.toMatchObject({
+      code: "network_error",
+      provider: "stripe",
+      isWriteUnknown: false,
+    });
 
     await edgeFetch({
       url: "https://api.provider.test/v1/x",
@@ -974,7 +1022,7 @@ describe("@paykeel/core — currency exponents, requestId tracking, safe seriali
         return new Response("0123456789");
       },
     });
-    await edgeFetchRaw({
+    const manualRedirectRes = await edgeFetchRaw({
       url: "https://api.provider.test/v1/x",
       method: "GET",
       provider: "stripe",
@@ -982,9 +1030,14 @@ describe("@paykeel/core — currency exponents, requestId tracking, safe seriali
       maxResponseBytes: 0,
       fetch: async (_input, init) => {
         expect(init?.redirect).toBe("manual");
-        return new Response("x".repeat(128));
+        return new Response("redirect-body", {
+          status: 302,
+          headers: { location: "https://proxy.example/next" },
+        });
       },
     });
+    expect(manualRedirectRes.status).toBe(302);
+    expect(manualRedirectRes.rawText).toBe("redirect-body");
 
     for (const badRedirect of ["bogus", "", null]) {
       await expect(
