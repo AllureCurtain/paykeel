@@ -140,6 +140,20 @@ function assertValidMaxResponseBytes(
   return maxResponseBytes;
 }
 
+const REDIRECT_STATUS_CODES = new Set([301, 302, 303, 307, 308]);
+
+function isRedirectResponse(response: Response): boolean {
+  return response.type === "opaqueredirect" || REDIRECT_STATUS_CODES.has(response.status);
+}
+
+function cancelResponseBody(response: Response): void {
+  try {
+    response.body?.cancel().catch(() => {});
+  } catch {
+    // Ignore stream cancellation failures on minimal Response-like mocks.
+  }
+}
+
 function assertValidRedirect(
   redirect: RequestRedirect | undefined,
   provider: string,
@@ -153,6 +167,15 @@ function assertValidRedirect(
     });
   }
   return value;
+}
+
+/**
+ * Translates `"error"` into `"manual"` for the underlying `fetch()` call so Cloudflare
+ * Workers (`workerd`) never throws `Invalid redirect value ... enable fetch_redirect_error`,
+ * while still preventing redirects from being followed and letting us reject 3xx responses.
+ */
+function toRuntimeFetchRedirect(redirect: RequestRedirect): RequestRedirect {
+  return redirect === "error" ? "manual" : redirect;
 }
 
 function concatChunks(chunks: Uint8Array[], totalBytes: number): Uint8Array {
@@ -226,13 +249,20 @@ export async function edgeFetch(options: EdgeFetchOptions): Promise<Response> {
     const requestBody: BodyInit | undefined =
       body instanceof Uint8Array ? (body as unknown as BodyInit) : body;
 
-    return await fetchImpl(url, {
+    const response = await fetchImpl(url, {
       method,
       headers,
       body: requestBody,
       signal: controller.signal,
-      redirect,
+      redirect: toRuntimeFetchRedirect(redirect),
     });
+    if (redirect === "error" && isRedirectResponse(response)) {
+      cancelResponseBody(response);
+      throw new TypeError(
+        `Unexpected HTTP ${response.status || "opaque"} redirect response rejected (redirect policy is "error")`,
+      );
+    }
+    return response;
   } catch (cause) {
     throw createNetworkPaymentError({
       provider,
@@ -331,12 +361,19 @@ export async function edgeFetchRaw(options: EdgeFetchOptions): Promise<EdgeRawRe
         headers,
         body: requestBody,
         signal: controller.signal,
-        redirect,
+        redirect: toRuntimeFetchRedirect(redirect),
       }),
     );
     fetchPromise.catch(() => {});
 
     response = await Promise.race([fetchPromise, timeoutPromise]);
+
+    if (redirect === "error" && isRedirectResponse(response)) {
+      cancelResponseBody(response);
+      throw new TypeError(
+        `Unexpected HTTP ${response.status || "opaque"} redirect response rejected (redirect policy is "error")`,
+      );
+    }
 
     let rawBytes: Uint8Array;
 
